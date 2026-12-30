@@ -12,6 +12,7 @@ No packages. Only what comes with macOS: ScreenCaptureKit, VideoToolbox, AVFound
 |---|---|
 | `gpui`, `gpui_platform` | the interface. `windows/vendor/gpui_renderer_d3d11` is a changed copy of its renderer |
 | `windows`, `windows-core` | Windows' own capture, encoding, sound and Direct3D |
+| `embed-resource` (only for building) | the icon of `Afterimage.exe` |
 | `anyhow`, `serde`, `serde_json`, `async-channel`, `raw-window-handle` | errors, settings, messages between threads, the window's handle |
 | `image` | GIF and PNG |
 

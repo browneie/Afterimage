@@ -65,6 +65,12 @@ Known problems and limits. Add to this when you leave something behind, and move
 - **What:** Afterimage's own updates have to be signed with its certificate, but `afterimage.json` isn't. Someone who took over the GitHub account could offer a changed blur or add-on, and an add-on can do anything Afterimage can. Merging a harmful pull request without noticing does the same.
 - **Fix:** sign the list with Afterimage's certificate, before the next release. The certificate can't be in the add-ons repository, so the list would be signed by hand after each merge.
 
+### Game capture leaves out the mouse pointer (Windows)
+- **Where:** `obs.rs`, `capture.rs`
+- **What:** OBS's hook gives the game's picture without the pointer, and it isn't drawn on afterwards, whatever "Record the mouse pointer" says.
+- **Why it matters:** menus and strategy games are hard to follow without it.
+- **Fix:** draw the pointer on the picture while the game is in front and shows one.
+
 ## Low
 
 | Where | What | Fix, when it matters |

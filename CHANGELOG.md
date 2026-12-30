@@ -2,6 +2,12 @@
 
 What changed for users, newest first. Full notes are on the [releases page](https://github.com/browneie/Afterimage/releases).
 
+## 1.0.1 (2026-12-31)
+
+- Windows: the mouse pointer shows when you open Afterimage over a full-screen game.
+- Windows: game capture finds current versions of OBS Studio, which it said weren't installed.
+- Windows: the app has its icon in Explorer and the taskbar.
+
 ## 1.0.0 (2026-12-31)
 
 - A new logo, menu bar and tray icon, and teal in place of green unless you picked a color.

@@ -27,6 +27,12 @@ pub fn blocked(program: &std::path::Path) -> Option<String> {
     (PROTECTED.contains(&name.as_str()) || near()).then(|| format!("{title} has anti-cheat that could ban you for it"))
 }
 
+/// The hook's folder inside OBS's, which newer versions moved. Written with Windows' own slashes, which loading it into a game needs.
+fn hook_folder(obs: &std::path::Path) -> Option<std::path::PathBuf> {
+    let files = ["graphics-hook64.dll", "inject-helper64.exe", "get-graphics-offsets64.exe"];
+    ["core/win-capture/data", "data/obs-plugins/win-capture"].iter().map(|f| obs.join(f).components().collect::<std::path::PathBuf>()).find(|f| files.iter().all(|n| f.join(n).is_file()))
+}
+
 /// What the hook wants to know about Windows' graphics, in its order, from what OBS's helper prints.
 fn offsets(printed: &str) -> [u32; 19] {
     let mut known = HashMap::new();
@@ -153,9 +159,7 @@ mod hook {
 
     /// Where OBS keeps the hook, when it's installed.
     pub fn folder() -> Option<PathBuf> {
-        let files = ["graphics-hook64.dll", "inject-helper64.exe", "get-graphics-offsets64.exe"];
-        let inside = |root: PathBuf| root.join("data").join("obs-plugins").join("win-capture");
-        system::obs_folders().into_iter().map(inside).find(|f| files.iter().all(|n| f.join(n).is_file()))
+        system::obs_folders().iter().find_map(|f| super::hook_folder(f))
     }
 
     impl Hook {
@@ -394,6 +398,21 @@ mod tests {
     fn offsets_are_read() {
         let o = offsets("[d3d9]\r\npresent=0x84c0\r\n[dxgi]\r\npresent=0x10\r\nresize = 32\r\nbad=x\r\n");
         assert_eq!((o[1], o[6], o[7], o[8]), (0x84c0, 16, 32, 0));
+    }
+
+    #[test]
+    fn the_hook_is_found_in_old_and_new_obs() {
+        let root = std::env::temp_dir().join(format!("afterimage-hook-{}", std::process::id()));
+        for (obs, inside) in [("new", "core/win-capture/data"), ("old", "data/obs-plugins/win-capture")] {
+            let folder = root.join(obs).join(inside);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("graphics-hook64.dll"), "").unwrap();
+            std::fs::write(folder.join("inject-helper64.exe"), "").unwrap();
+            assert_eq!(hook_folder(&root.join(obs)), None);
+            std::fs::write(folder.join("get-graphics-offsets64.exe"), "").unwrap();
+            assert_eq!(hook_folder(&root.join(obs)), Some(folder));
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

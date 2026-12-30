@@ -742,6 +742,20 @@ pub fn open(cx: &mut App) {
                 Err(e) => tell(cx, format!("Couldn't open the overlay: {e:#}"), true),
             }
         });
+        // A game can take a moment to let go of the mouse.
+        let mut in_front = false;
+        for _ in 0..15 {
+            cx.background_executor().timer(Duration::from_millis(100)).await;
+            let window = cx.update(|cx| cx.global::<State>().window.and_then(|w| w.update(cx, |_, window, _| hwnd(window)).ok().flatten()));
+            let Some(window) = window else { return };
+            let front = unsafe { GetForegroundWindow() } == window;
+            // It was in front already, so the user went somewhere else.
+            if in_front && !front {
+                return;
+            }
+            in_front = front;
+            system::take_mouse(window);
+        }
     })
     .detach();
 }
@@ -803,12 +817,17 @@ pub fn quit(cx: &mut App) {
     .detach();
 }
 
+fn hwnd(window: &Window) -> Option<HWND> {
+    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+        RawWindowHandle::Win32(h) => Some(HWND(h.hwnd.get() as _)),
+        _ => None,
+    }
+}
+
 /// Keeps a window of ours out of recordings and screenshots. Before Windows 10 2004 it's in them.
 fn hide_from_capture(window: &Window) {
-    if let Ok(handle) = HasWindowHandle::window_handle(window)
-        && let RawWindowHandle::Win32(h) = handle.as_raw()
-    {
-        let _ = unsafe { SetWindowDisplayAffinity(HWND(h.hwnd.get() as _), WDA_EXCLUDEFROMCAPTURE) };
+    if let Some(window) = hwnd(window) {
+        let _ = unsafe { SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE) };
     }
 }
 

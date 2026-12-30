@@ -26,7 +26,7 @@ use windows::{
             Performance::{QueryPerformanceCounter, QueryPerformanceFrequency},
             Registry::{REG_BINARY, REG_DWORD, REG_SZ, REG_VALUE_TYPE, RRF_RT_ANY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6432KEY, RRF_SUBKEY_WOW6464KEY, RegGetValueW},
             SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
-            Threading::{CreateEventW, GetCurrentThreadId, GetExitCodeProcess, INFINITE, IsWow64Process, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, SetEvent, WaitForSingleObject},
+            Threading::{AttachThreadInput, CreateEventW, GetCurrentThreadId, GetExitCodeProcess, INFINITE, IsWow64Process, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, SetEvent, WaitForSingleObject},
         },
         UI::{
             Input::KeyboardAndMouse::*,
@@ -545,6 +545,32 @@ pub fn remove_tray() {
     }
 }
 
+/// Gives a window of this thread the keyboard and a visible pointer, which a full-screen game may hide and hold on to.
+pub fn take_mouse(window: HWND) {
+    unsafe {
+        let front = GetForegroundWindow();
+        if front != window {
+            // Windows can refuse this from another thread than the one in front, unless they're joined. One that hangs would hang this too.
+            let (ours, theirs) = (GetCurrentThreadId(), GetWindowThreadProcessId(front, None));
+            let joined = theirs != 0 && theirs != ours && !IsHungAppWindow(front).as_bool() && AttachThreadInput(ours, theirs, true).as_bool();
+            let _ = SetForegroundWindow(window);
+            if joined {
+                let _ = AttachThreadInput(ours, theirs, false);
+            }
+        }
+        let _ = ClipCursor(None);
+        let mut pointer = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
+        if GetCursorInfo(&mut pointer).is_ok() && (pointer.flags.0 & CURSOR_SHOWING.0 == 0 || pointer.hCursor.is_invalid()) {
+            // Windows counts how often it was hidden and shown. This leaves it at just shown.
+            while ShowCursor(true) < 1 {}
+            ShowCursor(false);
+            if let Ok(arrow) = LoadCursorW(None, IDC_ARROW) {
+                SetCursor(Some(arrow));
+            }
+        }
+    }
+}
+
 /// The picture of at least this size in the app's icon file.
 pub fn app_icon(size: i32) -> Option<HICON> {
     let file: &[u8] = include_bytes!("../Assets/App.ico");
@@ -727,4 +753,79 @@ pub fn save_png(path: &Path, pixels: &[u8], width: u32, height: u32) -> Result<(
     let part = path.with_extension("part");
     image::save_buffer_with_format(&part, &rgb, width, height, image::ColorType::Rgb8, image::ImageFormat::Png)?;
     Ok(std::fs::rename(part, path)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{sync::mpsc, time::Duration};
+
+    unsafe extern "system" fn hides_the_pointer(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        if message == WM_SETCURSOR {
+            unsafe { SetCursor(None) };
+            return LRESULT(1);
+        }
+        unsafe { DefWindowProcW(window, message, w, l) }
+    }
+
+    unsafe extern "system" fn plain(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        unsafe { DefWindowProcW(window, message, w, l) }
+    }
+
+    fn whole_screen(class: PCWSTR, on_message: WNDPROC, style: WINDOW_EX_STYLE) -> HWND {
+        unsafe {
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: on_message, lpszClassName: class, ..Default::default() });
+            let (w, h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+            CreateWindowExW(style, class, class, WS_POPUP | WS_VISIBLE, 0, 0, w, h, None, None, None, None).unwrap()
+        }
+    }
+
+    fn handle_messages(for_ms: u64) {
+        let (until, mut message) = (std::time::Instant::now() + Duration::from_millis(for_ms), MSG::default());
+        while std::time::Instant::now() < until {
+            while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
+                unsafe { DispatchMessageW(&message) };
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn pointer() -> CURSORINFO {
+        let mut pointer = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
+        unsafe { GetCursorInfo(&mut pointer) }.unwrap();
+        pointer
+    }
+
+    #[test]
+    fn the_pointer_is_taken_from_a_full_screen_game() {
+        let (ready, is_ready) = mpsc::channel();
+        let game = std::thread::spawn(move || unsafe {
+            let window = whole_screen(w!("AfterimageTestGame"), Some(hides_the_pointer), WINDOW_EX_STYLE(0));
+            let _ = SetForegroundWindow(window);
+            while ShowCursor(false) >= 0 {}
+            SetCursor(None);
+            let _ = ClipCursor(Some(&RECT { left: 100, top: 100, right: 200, bottom: 200 }));
+            handle_messages(300);
+            ready.send(()).unwrap();
+            handle_messages(1500);
+            let _ = DestroyWindow(window);
+        });
+        is_ready.recv().unwrap();
+        assert!(pointer().hCursor.is_invalid() || pointer().flags.0 & CURSOR_SHOWING.0 == 0, "the game didn't hide it");
+        let window = whole_screen(w!("AfterimageTestOverlay"), Some(plain), WS_EX_TOPMOST | WS_EX_TOOLWINDOW);
+        for _ in 0..5 {
+            take_mouse(window);
+            handle_messages(100);
+        }
+        let (now, front, mut area) = (pointer(), unsafe { GetForegroundWindow() }, RECT::default());
+        unsafe { GetClipCursor(&mut area) }.unwrap();
+        // The count was left at just shown, so hiding it once hides it.
+        let count = unsafe { ShowCursor(false) };
+        game.join().unwrap();
+        let _ = unsafe { DestroyWindow(window) };
+        assert_eq!(front, window);
+        assert!(now.flags.0 & CURSOR_SHOWING.0 != 0 && !now.hCursor.is_invalid(), "it's still hidden");
+        assert!(area.right - area.left > 100, "it's still locked");
+        assert_eq!(count, -1);
+    }
 }
