@@ -5,14 +5,14 @@ use windows::{
     Win32::{
         Foundation::{HMODULE, RECT},
         Graphics::{
-            Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1},
+            Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1, Fxc::D3DCompile},
             Direct3D11::*,
             Dxgi::{Common::*, IDXGIDevice},
         },
         Media::MediaFoundation::*,
         System::WinRT::Direct3D11::CreateDirect3D11DeviceFromDXGIDevice,
     },
-    core::Interface,
+    core::{Interface, PCSTR},
 };
 
 #[derive(Clone)]
@@ -22,6 +22,15 @@ pub struct Gpu {
     pub manager: IMFDXGIDeviceManager,
     pub winrt: IDirect3DDevice,
     pub name: String,
+}
+
+pub fn compile(shader: &str, entry: PCSTR, target: PCSTR) -> Result<Vec<u8>> {
+    unsafe {
+        let mut code = None;
+        D3DCompile(shader.as_ptr() as _, shader.len(), None, None, None, entry, target, 0, 0, &mut code, None).context("A shader can't be made")?;
+        let code = code.context("Windows gave no shader")?;
+        Ok(std::slice::from_raw_parts(code.GetBufferPointer() as *const u8, code.GetBufferSize()).to_vec())
+    }
 }
 
 pub fn pack(high: u32, low: u32) -> u64 {

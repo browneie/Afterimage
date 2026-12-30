@@ -60,7 +60,7 @@ pub use hook::{Frames, Hook, folder};
 #[cfg(windows)]
 mod hook {
     use super::*;
-    use crate::{gpu::Gpu, system};
+    use crate::{gpu::{Gpu, compile}, system};
     use anyhow::{Context, Result, bail, ensure};
     use std::{
         os::windows::process::CommandExt,
@@ -73,14 +73,14 @@ mod hook {
         Win32::{
             Foundation::{HANDLE, HWND, WAIT_OBJECT_0},
             Graphics::{
-                Direct3D::{D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, Fxc::D3DCompile},
+                Direct3D::D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
                 Direct3D11::*,
                 Dxgi::Common::*,
             },
             System::{Memory::*, Threading::*},
             UI::WindowsAndMessaging::GetWindowThreadProcessId,
         },
-        core::{HSTRING, Owned, PCSTR, s},
+        core::{HSTRING, Owned, s},
     };
 
     // hook_info in OBS's graphics-hook-info.h, which is 648 bytes long.
@@ -325,21 +325,12 @@ mod hook {
             return float4(tex.Load(int3(pos.x, h - 1 - uint(pos.y), 0)).rgb, 1);
         }";
 
-    fn compile(entry: PCSTR, target: PCSTR) -> Result<Vec<u8>> {
-        unsafe {
-            let mut code = None;
-            D3DCompile(SHADER.as_ptr() as _, SHADER.len(), None, None, None, entry, target, 0, 0, &mut code, None).context("A shader can't be made")?;
-            let code = code.context("Windows gave no shader")?;
-            Ok(std::slice::from_raw_parts(code.GetBufferPointer() as *const u8, code.GetBufferSize()).to_vec())
-        }
-    }
-
     impl Turn {
         fn new(gpu: &Gpu, width: u32, height: u32, format: DXGI_FORMAT) -> Result<Self> {
             let (mut vertex, mut pixel, mut raster) = (None, None, None);
             unsafe {
-                gpu.device.CreateVertexShader(&compile(s!("vs"), s!("vs_4_0"))?, None, Some(&mut vertex))?;
-                gpu.device.CreatePixelShader(&compile(s!("ps"), s!("ps_4_0"))?, None, Some(&mut pixel))?;
+                gpu.device.CreateVertexShader(&compile(SHADER, s!("vs"), s!("vs_4_0"))?, None, Some(&mut vertex))?;
+                gpu.device.CreatePixelShader(&compile(SHADER, s!("ps"), s!("ps_4_0"))?, None, Some(&mut pixel))?;
                 let desc = D3D11_RASTERIZER_DESC { FillMode: D3D11_FILL_SOLID, CullMode: D3D11_CULL_NONE, ..Default::default() };
                 gpu.device.CreateRasterizerState(&desc, Some(&mut raster))?;
             }

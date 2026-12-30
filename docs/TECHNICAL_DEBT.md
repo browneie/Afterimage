@@ -71,6 +71,11 @@ Known problems and limits. Add to this when you leave something behind, and move
 - **Why it matters:** menus and strategy games are hard to follow without it.
 - **Fix:** draw the pointer on the picture while the game is in front and shows one.
 
+### An app that goes full screen during a recording can lose its pointer (Windows)
+- **Where:** `watch` in `engine.rs`
+- **What:** a chosen app is captured another way once it fills the screen, because the usual way can hide the mouse pointer. A recording that's going keeps the way it began with, so the pointer can be gone until it ends.
+- **Fix:** switch inside `Capture` without starting the encoder again.
+
 ## Low
 
 | Where | What | Fix, when it matters |

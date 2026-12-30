@@ -29,7 +29,7 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{HWND, SIZE},
+        Foundation::{HWND, POINT, SIZE},
         Graphics::Gdi::*,
         System::Com::{COINIT_MULTITHREADED, CoInitializeEx},
         UI::{
@@ -822,6 +822,12 @@ fn hwnd(window: &Window) -> Option<HWND> {
         RawWindowHandle::Win32(h) => Some(HWND(h.hwnd.get() as _)),
         _ => None,
     }
+}
+
+/// A place on the screen as one in the window.
+pub fn inside(mut at: POINT, window: &Window) -> Option<gpui::Point<Pixels>> {
+    let scale = window.scale_factor();
+    unsafe { ScreenToClient(hwnd(window)?, &mut at) }.as_bool().then(|| point(px(at.x as f32 / scale), px(at.y as f32 / scale)))
 }
 
 /// Keeps a window of ours out of recordings and screenshots. Before Windows 10 2004 it's in them.

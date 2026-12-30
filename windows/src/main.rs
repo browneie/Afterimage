@@ -31,6 +31,7 @@ mod capture;
 mod controls;
 #[cfg(windows)]
 mod convert;
+mod duplication;
 #[cfg(windows)]
 mod encoder;
 #[cfg(windows)]

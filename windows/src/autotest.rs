@@ -951,9 +951,10 @@ fn own_track(report: &Report, folder: &Path) -> Result<(String, ())> {
 /// What can be tried without a game: turning pictures, and whether OBS's hook is there.
 fn game_capture(report: &Report) -> Result<(String, ())> {
     crate::obs::try_turning()?;
+    crate::duplication::try_pointer()?;
     let found = crate::obs::folder();
     report.note("OBS's game capture hook", &found.map_or("not installed".into(), |f| f.display().to_string()));
-    Ok(("pictures are turned the right way up; the hook itself needs a game".into(), ()))
+    Ok(("pictures are turned the right way up and get the mouse pointer; the hook itself needs a game".into(), ()))
 }
 
 /// Shows a white flash and plays a note at the same moment, then looks how far apart they are in the clip.

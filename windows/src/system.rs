@@ -125,18 +125,28 @@ pub fn app_of(window: HWND) -> Option<AppWindow> {
     Some(AppWindow { key, name, window: window.0 as isize })
 }
 
+/// Whether this program is in front, or Afterimage over it.
+pub fn in_front(id: u32) -> bool {
+    let front = process_of(unsafe { GetForegroundWindow() }.0 as isize);
+    front == id || front == std::process::id()
+}
+
 pub fn app_in_front() -> Option<AppWindow> {
     app_of(unsafe { GetForegroundWindow() })
 }
 
 /// Whether the app in front fills its screen. Windows doesn't say what's a game.
 pub fn game_in_front() -> bool {
+    let window = unsafe { GetForegroundWindow() };
+    fills_screen(window) && app_of(window).is_some_and(|a| a.key != "explorer.exe")
+}
+
+pub fn fills_screen(window: HWND) -> bool {
     unsafe {
-        let window = GetForegroundWindow();
         let (mut r, mut m) = (RECT::default(), MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() });
         let known = GetWindowRect(window, &mut r).is_ok() && GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &mut m).as_bool();
         let all = m.rcMonitor;
-        known && r.left <= all.left && r.top <= all.top && r.right >= all.right && r.bottom >= all.bottom && app_of(window).is_some_and(|a| a.key != "explorer.exe")
+        known && r.left <= all.left && r.top <= all.top && r.right >= all.right && r.bottom >= all.bottom
     }
 }
 
@@ -545,6 +555,13 @@ pub fn remove_tray() {
     }
 }
 
+/// Where the pointer is when Windows doesn't show it.
+pub fn hidden_pointer() -> Option<POINT> {
+    let mut pointer = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
+    unsafe { GetCursorInfo(&mut pointer) }.ok()?;
+    (pointer.flags.0 & CURSOR_SHOWING.0 == 0).then_some(pointer.ptScreenPos)
+}
+
 /// Gives a window of this thread the keyboard and a visible pointer, which a full-screen game may hide and hold on to.
 pub fn take_mouse(window: HWND) {
     unsafe {
@@ -739,11 +756,15 @@ impl<T> std::ops::Deref for Shared<T> {
 }
 
 pub fn now() -> i64 {
-    let (mut count, mut per_second) = (0, 1);
-    unsafe {
-        let _ = QueryPerformanceCounter(&mut count);
-        let _ = QueryPerformanceFrequency(&mut per_second);
-    }
+    let mut count = 0;
+    let _ = unsafe { QueryPerformanceCounter(&mut count) };
+    from_counter(count)
+}
+
+/// A time of Windows' precise clock in the same units as `now`.
+pub fn from_counter(count: i64) -> i64 {
+    let mut per_second = 1;
+    let _ = unsafe { QueryPerformanceFrequency(&mut per_second) };
     (count as i128 * crate::media::SECOND as i128 / per_second.max(1) as i128) as i64
 }
 

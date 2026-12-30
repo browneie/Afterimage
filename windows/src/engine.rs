@@ -96,6 +96,8 @@ struct Running {
     capture: Capture,
     /// The window that's captured, when it's not a whole screen.
     window: Option<isize>,
+    /// Whether that window fills its screen, which is captured another way.
+    fills: bool,
     /// Whether it's a game by itself, through OBS's hook.
     hooked: bool,
     sounds: Vec<(Kind, AudioCapture)>,
@@ -316,6 +318,8 @@ impl Worker {
         let window = self.running.as_ref().and_then(|r| r.window);
         // A window that's captured already stays, also while it's minimized.
         let moved = !window.is_some_and(system::is_open) && self.chosen_app().map(|a| a.window) != window;
+        let changed = |r: &Running| r.window.is_some_and(|w| !system::is_minimized(w) && system::fills_screen(HWND(w as _)) != r.fills);
+        let moved = moved || self.running.as_ref().is_some_and(changed);
         self.hook = self.hook.take().filter(|h| !h.gone());
         self.settle_again(moved);
         self.hook_game();
@@ -438,7 +442,8 @@ impl Worker {
         }
         *self.info.lock().unwrap() = capture.info.clone();
         let window = if let Target::Window(w) = target { Some(w.0 as isize) } else { None };
-        self.running = Some(Running { capture, window, hooked: self.hook.is_some(), sounds, settings: s.clone(), started: Instant::now() });
+        let fills = matches!(target, Target::Window(w) if system::fills_screen(w));
+        self.running = Some(Running { capture, window, fills, hooked: self.hook.is_some(), sounds, settings: s.clone(), started: Instant::now() });
         self.retry_at = None;
         Ok(())
     }

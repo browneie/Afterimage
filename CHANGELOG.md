@@ -2,6 +2,10 @@
 
 What changed for users, newest first. Full notes are on the [releases page](https://github.com/browneie/Afterimage/releases).
 
+## 1.0.2 (2026-12-31)
+
+- Windows: recording no longer makes the mouse pointer disappear in full-screen games.
+
 ## 1.0.1 (2026-12-31)
 
 - Windows: the mouse pointer shows when you open Afterimage over a full-screen game.

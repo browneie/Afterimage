@@ -16,7 +16,7 @@ use crate::{
 };
 use gpui::{
     AnyElement, AsyncWindowContext, Bounds, Context, Div, FocusHandle, FontWeight, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ObjectFit, Pixels, Render, RenderImage, Role, ScrollHandle, SharedString, Task, Window, canvas, div, fill, img, point, prelude::*, px, size,
+    ObjectFit, PathBuilder, Pixels, Render, RenderImage, Role, ScrollHandle, SharedString, Task, Window, canvas, deferred, div, fill, img, point, prelude::*, px, size,
     svg,
 };
 use std::{
@@ -180,6 +180,41 @@ pub struct Overlay {
     pub timing: Timing,
     refreshing: Task<()>,
     _status: Task<()>,
+    /// Where to draw an arrow, while a full-screen game keeps Windows from showing one.
+    pointer: Option<gpui::Point<Pixels>>,
+    _pointer: Task<()>,
+}
+
+fn follow_pointer(window: &Window, cx: &mut Context<Overlay>) -> Task<()> {
+    cx.spawn_in(window, async |this, cx| {
+        loop {
+            cx.background_executor().timer(Duration::from_millis(15)).await;
+            let looked = this.update_in(cx, |o: &mut Overlay, window, cx| {
+                let at = system::hidden_pointer().and_then(|p| ui::inside(p, window));
+                if at != o.pointer {
+                    o.pointer = at;
+                    cx.notify();
+                }
+            });
+            if looked.is_err() {
+                return;
+            }
+        }
+    })
+}
+
+fn arrow(at: gpui::Point<Pixels>) -> impl IntoElement {
+    let paint = move |_, _, window: &mut Window, _: &mut gpui::App| {
+        let corners = [(0., 0.), (0., 17.5), (4.2, 13.4), (7., 20.), (9.6, 18.9), (6.9, 12.4), (12.6, 12.4)].map(|(x, y)| at + point(px(x), px(y)));
+        for (mut path, tint) in [(PathBuilder::fill(), gpui::white()), (PathBuilder::stroke(px(1.1)), gpui::black())] {
+            path.add_polygon(&corners, true);
+            if let Ok(path) = path.build() {
+                window.paint_path(path, tint);
+            }
+        }
+    };
+    // Over open lists too.
+    deferred(canvas(|_, _, _| (), paint).absolute().size_0()).with_priority(usize::MAX)
 }
 
 fn details(clip: &Clip) -> Details {
@@ -263,6 +298,8 @@ impl Overlay {
             timing: Timing::default(),
             refreshing: Task::ready(()),
             _status: status,
+            pointer: None,
+            _pointer: follow_pointer(window, cx),
         };
         overlay.refresh(None, window, cx);
         overlay
@@ -1513,5 +1550,6 @@ impl Render for Overlay {
             .child(center)
             .children(message)
             .child(self.end_of_frame(started, cx))
+            .children(self.pointer.map(arrow))
     }
 }

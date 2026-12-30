@@ -53,7 +53,7 @@ Trimming without converting is `ClipTrimmer`, in `Clips`.
 |---|---|
 | `main.rs`, `ui.rs`, `system.rs` | launch, what the interface and other threads tell each other, tray, shortcuts, windows and folders |
 | `engine.rs`, `replay.rs`, `logic.rs` | starting and stopping capture, saving, the replay buffer and sessions, rules that need no Windows |
-| `capture.rs`, `obs.rs`, `gpu.rs` | Windows.Graphics.Capture, OBS's game capture hook, Direct3D and colour conversion |
+| `capture.rs`, `duplication.rs`, `obs.rs`, `gpu.rs` | Windows.Graphics.Capture, Desktop Duplication with the pointer drawn in, OBS's game capture hook, Direct3D and colour conversion |
 | `audio.rs`, `encoder.rs`, `media.rs`, `av1.rs` | sound and a track for each app, Media Foundation |
 | `mp4.rs`, `mkv.rs`, `convert.rs`, `tool.rs`, `blur.rs` | writing, trimming and converting clips, f0e's blur |
 | `clips.rs`, `inputs.rs` | the list, folders and notes on files, keys on clips |

@@ -1,10 +1,11 @@
 use crate::{
+    duplication::{self, Duplicator, output_of},
     encoder::Encoder,
     gpu::{Converter, Gpu, size_of},
     obs::{Frames, Hook},
     media::{Codec, Frame, Quality, SECOND, VideoConfig, bitrate},
     settings::Effort,
-    system::{Shared, now},
+    system::{self, Shared, now},
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -26,9 +27,10 @@ use windows::{
         Foundation::{HWND, ERROR_BROKEN_PIPE},
         Graphics::{
             Direct3D11::{D3D11_TEXTURE2D_DESC, ID3D11Texture2D},
-            Dxgi::{Common::*, DXGI_ERROR_WAIT_TIMEOUT, IDXGIDevice, IDXGIOutput1},
-            Gdi::HMONITOR,
+            Dxgi::{Common::*, DXGI_ERROR_WAIT_TIMEOUT},
+            Gdi::{HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromWindow},
         },
+        System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL},
         System::WinRT::{Direct3D11::IDirect3DDxgiInterfaceAccess, Graphics::Capture::IGraphicsCaptureItemInterop},
     },
     core::{Interface, factory},
@@ -135,13 +137,13 @@ pub struct Timing {
 /// What pictures come from.
 enum From {
     Windows { _source: Source, _item: GraphicsCaptureItem },
-    /// A thread that asks a hooked game for them.
-    Game(Arc<AtomicBool>, Option<std::thread::JoinHandle<()>>),
+    /// A thread that asks a hooked game or a screen for them.
+    Thread(Arc<AtomicBool>, Option<std::thread::JoinHandle<()>>),
 }
 
 impl Drop for From {
     fn drop(&mut self) {
-        if let From::Game(stop, thread) = self {
+        if let From::Thread(stop, thread) = self {
             stop.store(true, Relaxed);
             if let Some(t) = thread.take() {
                 let _ = t.join();
@@ -188,7 +190,22 @@ impl Capture {
         let on_error = Arc::new(on_error);
         let gpu = Gpu::new()?;
         let mut frames = o.game.clone().map(|h| Frames::open(&gpu, h, o.fps)).transpose()?;
-        let item = if frames.is_some() { None } else { Some(item_for(o.target.0)?) };
+        // Windows' newer way of capturing makes it stop showing the mouse pointer over some full-screen games.
+        let filled = match o.target.0 {
+            _ if frames.is_some() => None,
+            Target::Screen(m) => Some(m),
+            Target::Window(w) => system::fills_screen(w).then(|| unsafe { MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST) }),
+        };
+        let (mut screen, mut why) = (None, String::new());
+        if let Some(monitor) = filled {
+            match Duplicator::new(&gpu, monitor, o.pointer) {
+                Ok(d) => screen = Some((d, monitor)),
+                Err(e) => why = format!(", without desktop duplication: {e:#}"),
+            }
+        }
+        let target = screen.as_ref().map_or(o.target.0, |s| Target::Screen(s.1));
+        let item = if frames.is_some() { None } else { Some(item_for(target)?) };
+        let duplicated = screen.as_ref().map(|s| s.0.size()).transpose()?;
         let native = match (&frames, &item) {
             (Some(f), _) => SizeInt32 { Width: f.size.0 as i32, Height: f.size.1 as i32 },
             (_, Some(i)) => {
@@ -197,7 +214,7 @@ impl Capture {
                     closed("What was captured was closed, turned off or unplugged.".into());
                     Ok(())
                 }))?;
-                i.Size()?
+                duplicated.map_or_else(|| i.Size(), |(w, h)| Ok(SizeInt32 { Width: w as i32, Height: h as i32 }))?
             }
             _ => unreachable!(),
         };
@@ -211,7 +228,7 @@ impl Capture {
         let converter = Converter::new(&gpu, config.width, config.height, o.fps)?;
         let encoder = Encoder::new(gpu.clone(), config.clone(), bitrate, o.effort, key, on_frame)?;
         let info = format!(
-            "{} x {}, {} fps, {}, {} Mbps, {}{}",
+            "{} x {}, {} fps, {}, {} Mbps, {}{}{why}",
             config.width,
             config.height,
             o.fps,
@@ -253,9 +270,39 @@ impl Capture {
                     }
                 }
             });
-            return Ok(Self { source: Some(From::Game(stop, Some(thread))), work, counts, info: format!("{info}, game capture"), config });
+            return Ok(Self { source: Some(From::Thread(stop, Some(thread))), work, counts, info: format!("{info}, game capture"), config });
         }
         let item = item.context("There's nothing to capture")?;
+        if let Some((mut screen, _)) = screen.take() {
+            // While the chosen app isn't in front, other windows are on its screen.
+            let app = if let Target::Window(w) = o.target.0 { Some(system::process_of(w.0 as isize)) } else { None };
+            let stop = Arc::new(AtomicBool::new(false));
+            let stopping = stop.clone();
+            let item = Shared(item);
+            let thread = std::thread::spawn(move || {
+                // It says when the screen is unplugged.
+                let _item = item;
+                let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+                while !stopping.load(Relaxed) {
+                    let mut take = || -> Result<()> {
+                        let Some(pts) = screen.next()? else { return Ok(()) };
+                        c.arrived.fetch_add(1, Relaxed);
+                        let mut work = w.lock().unwrap();
+                        if work.encoder.is_none() || app.is_some_and(|a| !system::in_front(a)) || !work.due(pts, interval) {
+                            return Ok(());
+                        }
+                        let picture = screen.picture()?;
+                        work.offer(picture, size_of(picture), pts, &c, measure)
+                    };
+                    let taken = take();
+                    screen.release();
+                    if let Err(e) = taken {
+                        return on_error(format!("{e:#}"));
+                    }
+                }
+            });
+            return Ok(Self { source: Some(From::Thread(stop, Some(thread))), work, counts, info, config });
+        }
         let source = Source::start(&gpu, &item, o.fps, o.pointer, move |pool| {
             let mut work = w.lock().unwrap();
             if work.failed || work.encoder.is_none() {
@@ -301,6 +348,16 @@ impl Work {
         Ok(())
     }
 
+    /// Whether it's time for the next picture.
+    fn due(&mut self, pts: i64, interval: i64) -> bool {
+        // An eighth of a frame early still counts, as screens don't refresh at exactly their rate.
+        let due = pts >= self.next.saturating_sub(interval / 8);
+        if due {
+            self.next = if self.next == i64::MIN || pts - self.next > interval { pts + interval } else { self.next + interval };
+        }
+        due
+    }
+
     fn take(
         &mut self,
         pool: &Direct3D11CaptureFramePool,
@@ -313,9 +370,7 @@ impl Work {
         counts.arrived.fetch_add(1, Relaxed);
         let pts = frame.SystemRelativeTime()?.Duration;
         let content = frame.ContentSize()?;
-        // An eighth of a frame early still counts, as screens don't refresh at exactly their rate.
-        if pts >= self.next.saturating_sub(interval / 8) {
-            self.next = if self.next == i64::MIN || pts - self.next > interval { pts + interval } else { self.next + interval };
+        if self.due(pts, interval) {
             let texture = texture(&frame)?;
             self.offer(&texture, (content.Width.max(1) as u32, content.Height.max(1) as u32), pts, counts, measure)?;
         }
@@ -331,6 +386,9 @@ impl Work {
 /// The screen as BGRA pixels, with its width and height.
 pub fn screenshot(monitor: HMONITOR) -> Result<(Vec<u8>, u32, u32)> {
     // Windows never gives back one picture's worth of graphics memory for each capture session, so that's the second choice.
+    if let Some(newest) = duplication::newest(monitor) {
+        return newest;
+    }
     duplicate(monitor).or_else(|why| capture_one(monitor).with_context(|| format!("copying the screen didn't work either: {why:#}")))
 }
 
@@ -338,12 +396,7 @@ pub fn screenshot(monitor: HMONITOR) -> Result<(Vec<u8>, u32, u32)> {
 pub fn duplicate(monitor: HMONITOR) -> Result<(Vec<u8>, u32, u32)> {
     let gpu = Gpu::new()?;
     unsafe {
-        let adapter = gpu.device.cast::<IDXGIDevice>()?.GetAdapter()?;
-        let mut outputs = (0..).map_while(|i| adapter.EnumOutputs(i).ok());
-        let output = outputs.find(|o| o.GetDesc().is_ok_and(|d| d.Monitor == monitor)).context("the screen is on another graphics card")?;
-        let turned = output.GetDesc()?.Rotation;
-        ensure!(turned == DXGI_MODE_ROTATION_IDENTITY || turned == DXGI_MODE_ROTATION_UNSPECIFIED, "the screen is rotated");
-        let copy = output.cast::<IDXGIOutput1>()?.DuplicateOutput(&gpu.device)?;
+        let copy = output_of(&gpu, monitor)?.DuplicateOutput(&gpu.device)?;
         let started = Instant::now();
         while started.elapsed() < Duration::from_millis(500) {
             let (mut info, mut frame) = Default::default();
