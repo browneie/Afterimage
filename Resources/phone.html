@@ -1,0 +1,298 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<title>Afterimage</title>
+<style>
+  :root { color-scheme: dark; --bg: #121211; --text: #ecebe7; --muted: #979690; --line: #2e2d2a; --on: #3cc4b4; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 15px -apple-system, system-ui, "Segoe UI", Roboto, sans-serif;
+         padding: max(16px, env(safe-area-inset-top)) 16px max(24px, env(safe-area-inset-bottom)); }
+  h1 { font-size: 26px; margin: 4px 0 12px; letter-spacing: -.02em; }
+  button, a { font: inherit; color: inherit; }
+  #filters { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 14px; }
+  #filters button { flex: none; min-height: 36px; border: 1px solid var(--line); background: none; border-radius: 18px; padding: 0 14px; }
+  #filters [aria-pressed=true] { border-color: var(--on); background: #3cc4b426; }
+  #clips { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 16px 12px; }
+  .clip { border: 0; background: none; padding: 0; text-align: left; min-width: 0; }
+  .clip img { width: 100%; aspect-ratio: 16/9; object-fit: cover; background: #000; border-radius: 8px; display: block; }
+  .pic { position: relative; }
+  .pic i { position: absolute; right: 6px; bottom: 6px; background: #000b; border-radius: 4px; padding: 1px 5px; font: 600 12px ui-monospace, monospace; }
+  .clip b { display: block; margin-top: 7px; font-weight: 600; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .clip span, #note, .quiet { color: var(--muted); font-size: 13px; }
+  #viewer { position: fixed; inset: 0; background: var(--bg); padding: inherit; overflow: auto; }
+  #viewer[hidden] { display: none; }
+  #viewer video, #viewer img { width: 100%; max-height: 72vh; background: #000; border-radius: 8px; object-fit: contain; }
+  .row { display: flex; justify-content: space-between; align-items: center; min-height: 44px; gap: 12px; }
+  .row > * { border: 0; background: none; padding: 12px 0; text-decoration: none; }
+  #viewer h2 { font-size: 17px; margin: 14px 0 6px; overflow-wrap: anywhere; }
+  #save { color: var(--on); font-weight: 600; }
+  .pill { min-height: 44px; border: 1px solid var(--line); background: none; border-radius: 22px; padding: 0 16px; }
+  .pill.main { border-color: var(--on); background: #3cc4b433; font-weight: 600; }
+  .pill:disabled { opacity: .5; }
+  .pills { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
+  .mark { display: flex; justify-content: space-between; align-items: center; border-top: 1px solid var(--line); }
+  .mark button { border: 0; background: none; min-height: 48px; padding: 0; text-align: left; }
+  .mark button:first-child { flex: 1; }
+  .mark button:last-child { color: var(--on); padding-left: 24px; }
+  #bar { position: relative; height: 44px; margin: 8px 0; }
+  #bar::before, #kept, #bar u { content: ""; position: absolute; top: 18px; height: 8px; border-radius: 4px; background: var(--line); }
+  #bar::before { left: 0; right: 0; }
+  #kept { background: var(--on); }
+  #bar u { background: #ffffff59; top: 12px; height: 3px; }
+  #bar input { position: absolute; inset: 0; width: 100%; height: 44px; margin: 0; background: none; -webkit-appearance: none; appearance: none; pointer-events: none; }
+  #bar input::-webkit-slider-runnable-track { height: 44px; background: none; }
+  #bar input::-moz-range-track { background: none; }
+  #bar input::-webkit-slider-thumb { -webkit-appearance: none; pointer-events: auto; width: 26px; height: 44px; border: 0; border-radius: 8px; background: linear-gradient(#fff, #fff) center/4px 24px no-repeat, var(--on); background-clip: content-box; }
+  #bar input::-moz-range-thumb { pointer-events: auto; width: 26px; height: 44px; border: 0; border-radius: 8px; background: var(--on); }
+  .pill[aria-pressed=true] { border-color: var(--on); background: #3cc4b426; }
+  #opts h3 { font-size: 13px; font-weight: 600; color: var(--muted); margin: 18px 0 8px; }
+  #opts .pills { margin: 0 0 8px; }
+  #opts label { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 12px; margin: 4px 0; }
+  #opts label span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #opts label input { grid-column: 1 / -1; width: 100%; min-height: 36px; margin: 0; accent-color: var(--on); }
+  progress { width: 100%; height: 8px; accent-color: var(--on); }
+  .times { display: flex; justify-content: space-between; font: 13px ui-monospace, monospace; }
+  :focus-visible { outline: 2px solid var(--on); outline-offset: 2px; }
+</style>
+<h1>Afterimage</h1>
+<div id="filters"></div>
+<div id="clips"></div>
+<p id="note" role="status">Loading…</p>
+<div id="viewer" hidden>
+  <div class="row"><button id="back">‹ Back</button><a id="save" download>Download</a></div>
+  <div id="media"></div>
+  <h2 id="name"></h2>
+  <p id="said" class="quiet" role="status"></p>
+  <div id="look">
+    <div class="pills"><button id="trim" class="pill">Trim</button></div>
+    <div id="marks"></div>
+  </div>
+  <div id="cut" hidden>
+    <div id="bar"><div id="kept"></div><input id="from" type="range" step="0.1" aria-label="Start"><input id="to" type="range" step="0.1" aria-label="End"></div>
+    <div class="times"><span id="a"></span><span id="len"></span><span id="b"></span></div>
+    <div class="pills"><button id="here" class="pill">Start here</button><button id="there" class="pill">End here</button><button id="hear" class="pill">Play this part</button></div>
+    <div id="opts"></div>
+    <div class="pills"><button id="keep" class="pill main"></button><button id="stop" class="pill">Cancel</button></div>
+    <p id="how" class="quiet"></p>
+  </div>
+  <div id="busy" hidden><progress id="done" max="1" aria-label="Saving"></progress><div class="pills"><button id="halt" class="pill">Stop</button></div></div>
+</div>
+<script>
+  const $ = id => document.getElementById(id), el = (tag, props) => Object.assign(document.createElement(tag), props);
+  let clips = [], filter = "all";
+  const size = b => b > 1e9 ? (b / 1e9).toFixed(1) + " GB" : b > 1e6 ? Math.round(b / 1e6) + " MB" : Math.ceil(b / 1e3) + " KB";
+  const file = c => "clip/" + encodeURIComponent(c.file);
+  const time = t => { t = Math.floor(t); const h = Math.floor(t / 3600), m = Math.floor(t / 60) % 60, s = String(t % 60).padStart(2, "0"); return h ? `${h}:${String(m).padStart(2, "0")}:${s}` : `${m}:${s}`; };
+  const fine = t => time(t) + "." + Math.floor(t * 10 + 1e-6) % 10;
+  // What long replays save: a clip with bookmarks, or longer than the longest replay (20 minutes). Not the trims made from one.
+  const isSession = c => c.video && !c.copy && (c.file.startsWith("Sessions/") || c.marks.length > 0 || c.seconds > 1230);
+
+  function draw() {
+    const games = [...new Set(clips.map(c => c.game).filter(Boolean))];
+    const choices = [["all", "All"], ...(clips.some(c => c.favorite) ? [["fav", "★ Favourites"]] : []), ...(clips.some(isSession) ? [["sessions", "Sessions"]] : []), ...games.map(g => ["game:" + g, g])];
+    $("filters").replaceChildren(...(choices.length > 1 ? choices : []).map(([value, label]) => {
+      const b = el("button", { textContent: label, onclick() { filter = value; draw(); } });
+      b.setAttribute("aria-pressed", filter === value);
+      return b;
+    }));
+    const shown = clips.filter(c => filter === "all" || (filter === "fav" ? c.favorite : filter === "sessions" ? isSession(c) : "game:" + c.game === filter));
+    $("clips").replaceChildren(...shown.map(c => {
+      const b = el("button", { className: "clip", onclick() { open(c); } });
+      const pic = el("div", { className: "pic" });
+      pic.append(el("img", { src: "thumb/" + encodeURIComponent(c.file), loading: "lazy", alt: "" }));
+      if (c.seconds) pic.append(el("i", { textContent: time(c.seconds) }));
+      b.append(pic, el("b", { textContent: (c.favorite ? "★ " : "") + c.name }),
+               el("span", { textContent: new Date(c.date * 1000).toLocaleDateString() + " · " + size(c.bytes) + (c.marks.length ? ` · ${c.marks.length} bookmark${c.marks.length > 1 ? "s" : ""}` : "") }));
+      return b;
+    }));
+    $("note").textContent = shown.length ? "" : "No clips yet.";
+  }
+
+  let now, video, low, high, playing = false; // the open clip, its player, the seconds the trim bar shows, and whether only the kept part plays
+
+  function open(c) { show(c); $("viewer").hidden = false; document.body.style.overflow = "hidden"; history.pushState(1, ""); }
+
+  function show(c, said = "") {
+    now = c;
+    video = c.video ? el("video", { src: file(c), controls: true, autoplay: true, playsInline: true, ontimeupdate() { if (playing && video.currentTime >= +$("to").value) { video.pause(); playing = false; } } }) : null;
+    const m = video || el("img", { src: file(c), alt: c.name });
+    m.onerror = () => { $("said").textContent = "This phone can't play it. You can still download it."; $("trim").hidden = true; };
+    $("media").replaceChildren(m);
+    $("name").textContent = c.name;
+    $("said").textContent = said;
+    $("save").href = file(c) + "?download";
+    $("save").download = c.file.split("/").pop();
+    $("trim").hidden = !c.video;
+    $("marks").replaceChildren(...(c.marks.length ? [el("p", { className: "quiet", textContent: "Bookmarks" })] : []), ...c.marks.map(([a, b]) => {
+      const row = el("div", { className: "mark" }), cut = el("button", { textContent: "Trim", onclick() { ready(() => { edit(a, b); moved("from"); }); } });
+      cut.setAttribute("aria-label", `Trim the bookmark at ${time(a)}`);
+      row.append(el("button", { textContent: `${time(a)} – ${time(b)}`, onclick() { ready(() => { video.currentTime = a; video.play(); }); scrollTop(); } }), cut);
+      return row;
+    }));
+    editing(false);
+  }
+
+  const scrollTop = () => $("viewer").scrollTo({ top: 0, behavior: "smooth" });
+  const editing = on => { $("look").hidden = on; $("cut").hidden = !on; $("busy").hidden = true; playing = false; };
+  // The length is only known once the phone has read the start of the clip.
+  const ready = then => video.readyState ? then() : video.addEventListener("loadedmetadata", then, { once: true });
+
+  // On a long clip the bar only shows the part and as much around it, or the handles would be too coarse.
+  function edit(a, b) {
+    const more = Math.max(b - a, 30);
+    [low, high] = video.duration < 120 ? [0, video.duration] : [Math.max(a - more, 0), Math.min(b + more, video.duration)];
+    for (const h of [$("from"), $("to")]) { h.min = low; h.max = high; }
+    $("from").value = a;
+    $("to").value = Math.min(b, video.duration);
+    $("bar").querySelectorAll("u").forEach(u => u.remove());
+    for (const [s, e] of now.marks) if (e > low && s < high) $("bar").append(place(el("u", {}), Math.max(s, low), Math.min(e, high)));
+    if ($("cut").hidden) offer(now);
+    editing(true);
+    draws();
+    scrollTop();
+  }
+
+  // The computer's own choices for this clip, and what's picked. The same rows as Trim on the computer.
+  let can, want;
+  async function offer(c) {
+    can = want = null;
+    $("opts").replaceChildren();
+    $("keep").textContent = "Trim";
+    $("how").textContent = "The original stays as it is.";
+    try {
+      const r = await fetch("options/" + encodeURIComponent(c.file));
+      if (!r.ok) throw 0;
+      const got = await r.json();
+      if (now !== c) return;
+      can = got;
+      want = { addon: got.addon, format: got.format, quality: got.quality, on: new Set(got.sounds.filter(s => s.on).map(s => s.track)), volumes: {}, keys: false, blur: !!got.blur && got.blur.ready && got.blur.on, preset: got.blur && got.blur.now };
+      choices();
+    } catch { if (now === c) $("how").textContent = "Couldn't get the other options from the computer, so this saves the clip as it is. The original is kept."; }
+  }
+
+  const word = q => can.words.filter(w => q >= w.at).pop().word;
+  function pills(title, list) {
+    const box = el("div", { className: "pills" });
+    for (const [label, on, click, about] of list) {
+      const b = el("button", { className: "pill", textContent: label, title: about || "", onclick() { const i = [...$("opts").querySelectorAll("button")].indexOf(this); click(); choices(); const b = $("opts").querySelectorAll("button")[i]; if (b) b.focus({ preventScroll: true }); } });
+      b.setAttribute("aria-pressed", on);
+      box.append(b);
+    }
+    return [el("h3", { textContent: title }), box];
+  }
+  function slider(name, value, max, step, say, set) {
+    const row = el("label", {}), said = el("b", { textContent: say(value) }), bar = el("input", { type: "range", min: 0, max, step });
+    bar.value = value;
+    bar.oninput = () => { const v = set(+bar.value); bar.value = v; said.textContent = say(v); };
+    row.append(el("span", { textContent: name }), said, bar);
+    return row;
+  }
+
+  function choices() {
+    const tool = can.addons.find(a => a.id === want.addon), format = can.formats.find(f => f.id === want.format), rows = [];
+    rows.push(...pills("Save as", [
+      ...can.formats.map(f => [f.label, !tool && f === format, () => { want.addon = null; want.format = f.id; }]),
+      ...can.addons.map(a => [a.label, a === tool, () => { want.addon = a.id; }, a.about])]));
+    if (!tool && format.id !== "original") rows.push(slider("Quality", want.quality, 100, 1, q => format.id === "uhd" ? q + "%" : word(q), v => want.quality = v));
+    if (can.sounds.length && (!tool || tool.sound)) {
+      rows.push(...pills("Sound", can.sounds.map(s => [s.name, want.on.has(s.track), () => { want.on.delete(s.track) || want.on.add(s.track); }])));
+      if (!want.on.size) rows.push(el("p", { className: "quiet", textContent: "No sound" }));
+      for (const s of can.sounds) if (want.on.has(s.track))
+        rows.push(slider(s.name, want.volumes[s.track] ?? 100, 200, 5, v => v + "%", v => want.volumes[s.track] = Math.abs(v - 100) <= 5 ? 100 : v));
+    }
+    if (!tool && can.keys) rows.push(...pills("Keys", [["Show keys and clicks", want.keys, () => { want.keys = !want.keys; }]]));
+    if (!tool && can.blur) {
+      if (can.blur.ready) {
+        rows.push(...pills("Blur", [["Motion blur", want.blur, () => { want.blur = !want.blur; }]]));
+        if (want.blur) rows.push(...pills("Blur preset", can.blur.presets.map(p => [p, p === want.preset, () => { want.preset = p; }])));
+      } else rows.push(el("h3", { textContent: "Blur" }), el("p", { className: "quiet", textContent: "f0e blur isn't installed yet. Get it on the computer, in Settings, Add-ons." }));
+    }
+    $("opts").replaceChildren(...rows);
+    $("keep").textContent = tool ? "Save " + tool.label : format.id === "original" ? "Trim" : "Convert";
+    $("how").textContent = (tool ? tool.most ? `Up to ${Math.floor(tool.most)} seconds. ` : "" : want.blur ? (format.about ? format.about + " " : "") + "Blurring takes a while, often much longer than the clip itself. " : format.about ? format.about + " " : want.keys && format.id === "original" ? "Drawing the keys re-encodes the video at its own quality. "
+      : format.id === "original" ? "Saves without re-encoding. " : "Re-encodes into a new file. ") + "The original is kept.";
+  }
+
+  function asked() {
+    if (!want) return "";
+    if (want.addon) return "&addon=" + encodeURIComponent(want.addon) + sounds();
+    return `&format=${want.format}&quality=${want.quality}` + sounds() + (want.keys ? "&keys=1" : "") + (want.blur ? "&blur=" + encodeURIComponent(want.preset) : "");
+  }
+  const sounds = () => can.sounds.length ? `&sounds=${[...want.on].join(",")}&volumes=${[...want.on].filter(t => t in want.volumes).map(t => t + ":" + want.volumes[t]).join(",")}` : "";
+  // Where the handles' middles are: they stop half their width from the ends.
+  const at = t => { const x = (t - low) / (high - low); return `calc(${x * 100}% + ${13 - 26 * x}px)`; };
+  const place = (e, a, b) => { e.style.left = at(a); e.style.right = `calc(100% - ${at(b)})`; return e; };
+  function draws() {
+    const a = +$("from").value, b = +$("to").value;
+    place($("kept"), a, b);
+    $("a").textContent = fine(a); $("b").textContent = fine(b); $("len").textContent = fine(b - a) + " kept";
+    for (const h of [$("from"), $("to")]) h.setAttribute("aria-valuetext", fine(+h.value));
+  }
+  const gap = 0.5;
+  $("from").oninput = () => { $("from").value = Math.min(+$("from").value, +$("to").value - gap); moved("from"); };
+  $("to").oninput = () => { $("to").value = Math.max(+$("to").value, +$("from").value + gap); moved("to"); };
+  function moved(h) { playing = false; video.pause(); video.currentTime = +$(h).value; draws(); }
+
+  $("trim").onclick = () => ready(() => { const t = video.currentTime; video.pause(); video.duration < 120 ? edit(0, video.duration) : edit(Math.max(t - 15, 0), Math.min(t + 15, video.duration)); });
+  $("here").onclick = () => { const t = Math.min(video.currentTime, video.duration - gap), b = +$("to").value; edit(t, b > t + gap ? b : Math.min(t + 30, video.duration)); };
+  $("there").onclick = () => { const t = Math.max(video.currentTime, gap), a = +$("from").value; edit(a < t - gap ? a : Math.max(t - 30, 0), t); };
+  $("hear").onclick = () => { video.currentTime = +$("from").value; playing = true; video.play(); };
+  $("stop").onclick = () => editing(false);
+  $("keep").onclick = async () => {
+    const from = now, b = $("keep");
+    b.disabled = true;
+    video.pause();
+    $("said").textContent = "";
+    try {
+      const end = +$("to").value > video.duration - 0.15 ? video.duration : +$("to").value;
+      const r = await fetch(`trim/${encodeURIComponent(from.file)}?from=${(+$("from").value).toFixed(2)}&to=${end.toFixed(2)}${asked()}`, { method: "POST" });
+      if (r.status === 409) throw await r.text();
+      if (!r.ok) throw "That clip is gone from the computer.";
+      follow(await r.json(), from);
+    } catch (e) {
+      $("said").textContent = typeof e === "string" ? e : "Couldn't reach Afterimage. Is the computer still on?";
+      scrollTop();
+    }
+    b.disabled = false;
+  };
+
+  // The computer goes on saving when the phone locks or leaves the clip; this only shows how far it is.
+  let job;
+  const showing = c => now === c && !$("viewer").hidden;
+  async function follow(state, from) {
+    job = state.id;
+    editing(false);
+    $("look").hidden = true;
+    $("busy").hidden = false;
+    scrollTop();
+    while (state.file == null && state.problem == null) {
+      if (showing(from)) {
+        $("said").textContent = `${state.doing}… ${Math.floor(state.progress * 100)}%`;
+        $("done").value = state.progress;
+        $("halt").hidden = !state.canStop;
+      }
+      await new Promise(r => setTimeout(r, 500));
+      try {
+        const r = await fetch("saving/" + job);
+        state = r.ok ? await r.json() : { problem: "Afterimage was restarted, so the clip may not be saved." };
+      } catch { if (showing(from)) $("said").textContent = "Lost the connection. Still trying…"; }
+    }
+    if (state.file) await load().catch(() => {});
+    if (!showing(from)) return;
+    const c = clips.find(c => c.file === state.file);
+    if (state.listed && c) return show(c, "Saved as a new clip.");
+    $("busy").hidden = true;
+    if (state.file) { $("look").hidden = false; $("said").textContent = `Saved on the computer as ${state.file}.`; }
+    else { $("cut").hidden = false; $("said").textContent = state.problem; }
+  }
+  $("halt").onclick = () => fetch("stop/" + job, { method: "POST" }).catch(() => $("said").textContent = "Couldn't reach Afterimage.");
+
+  onpopstate = () => { $("viewer").hidden = true; $("media").replaceChildren(); document.body.style.overflow = ""; };
+  $("back").onclick = () => history.back();
+
+  const load = () => fetch("clips").then(r => { if (!r.ok) throw 0; return r.json(); }).then(list => { clips = list; draw(); });
+  load().catch(() => $("note").textContent = "Couldn't reach Afterimage. Check that the computer is on, on the same Wi-Fi, and that Phone access is still on.");
+</script>
+</html>

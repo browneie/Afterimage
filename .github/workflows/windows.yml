@@ -1,0 +1,127 @@
+# Builds the Windows app, signs it and its installer, and tries both on GitHub's
+# Windows machine: installing, updating to a newer version, and refusing installers that can't be trusted. Those machines
+# have no graphics card, so recording and the overlay are tested on a real PC with `Afterimage.exe --autotest`.
+name: Windows
+
+on:
+  push:
+    branches: [main]
+    paths: ['windows/**', '.github/workflows/windows.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: windows
+    env:
+      # Runs without Visual C++'s own files, which not every PC has.
+      RUSTFLAGS: -C target-feature=+crt-static
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Tools
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+      - name: Test
+        run: cargo test --release --locked
+      - name: Import the signing certificate
+        env:
+          PFX: ${{ secrets.WINDOWS_CERT_PFX }}
+          PFX_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          if (-not $env:PFX) { throw 'The WINDOWS_CERT_PFX secret is missing.' }
+          $file = Join-Path $env:RUNNER_TEMP 'release.pfx'
+          [IO.File]::WriteAllBytes($file, [Convert]::FromBase64String($env:PFX))
+          try {
+            $cert = Import-PfxCertificate -FilePath $file -CertStoreLocation Cert:\CurrentUser\My `
+              -Password (ConvertTo-SecureString $env:PFX_PASSWORD -AsPlainText -Force)
+          } finally { Remove-Item $file -Force }
+          # The certificate users' copies trust.
+          if ($cert.Thumbprint -ne '655EA986729A0AFAA05B9C57A6F3CFB15AA142DA') { throw "The secret has another certificate: $($cert.Thumbprint)" }
+      - name: Build, sign and package
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert | Where-Object Subject -eq 'CN=Afterimage Release'
+          function Sign($file) {
+            $null = Set-AuthenticodeSignature -FilePath $file -Certificate $cert -HashAlgorithm SHA256
+            if ((Get-AuthenticodeSignature $file).SignerCertificate.Thumbprint -ne $cert.Thumbprint) { throw "Signing $file failed." }
+          }
+          function Package($version, $out) {
+            cargo build --release
+            if ($LASTEXITCODE) { throw 'The build failed.' }
+            $null = New-Item -ItemType Directory -Force $out
+            $exe = Join-Path (Resolve-Path $out) 'Afterimage.exe'
+            Copy-Item target\release\afterimage.exe $exe -Force
+            Sign $exe
+            & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q "/DAppVersion=$version" "/DBin=$exe" "/O$(Resolve-Path $out)" installer\Afterimage.iss
+            if ($LASTEXITCODE) { throw 'The installer failed.' }
+            $setup = Join-Path (Resolve-Path $out) "Afterimage-$version-Windows-x64-Setup.exe"
+            Copy-Item $setup "$out\unsigned.exe"
+            Sign $setup
+          }
+          $version = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version = "([\d.]+)"').Groups[1].Value
+          "VERSION=$version" >> $env:GITHUB_ENV
+          # A newer one that's only for the test below.
+          Copy-Item Cargo.toml, Cargo.lock $env:RUNNER_TEMP
+          (Get-Content Cargo.toml -Raw) -replace '(?m)^version = "[\d.]+"', 'version = "99.0.0"' | Set-Content Cargo.toml -NoNewline
+          Package '99.0.0' 'dist\newer'
+          Copy-Item "$env:RUNNER_TEMP\Cargo.toml", "$env:RUNNER_TEMP\Cargo.lock" . -Force
+          Package $version 'dist'
+      - name: Install, update and uninstall
+        timeout-minutes: 10
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{5C82EE1B-8C86-4157-966F-0F973D4C317F}_is1'
+          $setup = Resolve-Path "dist\Afterimage-$env:VERSION-Windows-x64-Setup.exe"
+          $newer = Resolve-Path 'dist\newer\Afterimage-99.0.0-Windows-x64-Setup.exe'
+          function Run($file, $arguments) { (Start-Process $file $arguments -Wait -PassThru -RedirectStandardError "$env:RUNNER_TEMP\said.txt").ExitCode }
+          $quiet = '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
+          if (Run $setup $quiet) { throw 'Setup failed.' }
+          $app = Join-Path (Get-ItemProperty $key).InstallLocation 'Afterimage.exe'
+          if ((Get-ItemProperty $key).DisplayVersion -ne $env:VERSION -or -not (Test-Path $app)) { throw 'It is not installed.' }
+          Write-Host "installed $env:VERSION in $app"
+
+          # None of these may be installed.
+          $changed = "$env:RUNNER_TEMP\changed.exe"
+          $bytes = [IO.File]::ReadAllBytes($newer); $bytes[$bytes.Length / 2] = $bytes[$bytes.Length / 2] -bxor 1
+          [IO.File]::WriteAllBytes($changed, $bytes)
+          $bad = @(@('unsigned', (Resolve-Path 'dist\newer\unsigned.exe'), '99.0.0'), @('changed', $changed, '99.0.0'),
+                   @('someone else''s', "$env:SystemRoot\System32\curl.exe", '99.0.0'), @('not newer', $setup, $env:VERSION), @('another version', $newer, '99.0.1'))
+          foreach ($b in $bad) {
+            $code = Run $app @('--update-from', "`"$($b[1])`"", $b[2])
+            Write-Host "$($b[0]): $code, $(Get-Content "$env:RUNNER_TEMP\said.txt" -Raw)"
+            if ($code -ne 1) { throw "An installer that is $($b[0]) wasn't refused." }
+          }
+          if ((Get-ItemProperty $key).DisplayVersion -ne $env:VERSION) { throw 'One of them was installed.' }
+
+          if ($code = Run $app @('--update-from', "`"$newer`"", '99.0.0')) { throw "Updating failed ($code): $(Get-Content "$env:RUNNER_TEMP\said.txt" -Raw)" }
+          for ($i = 0; $i -lt 60 -and (Get-ItemProperty $key).DisplayVersion -ne '99.0.0'; $i++) { Start-Sleep 1 }
+          if ((Get-ItemProperty $key).DisplayVersion -ne '99.0.0') { throw 'The update was not installed.' }
+          Write-Host 'updated to 99.0.0'
+          for ($i = 0; $i -lt 30 -and -not ($open = Get-Process Afterimage -ErrorAction SilentlyContinue); $i++) { Start-Sleep 1 }
+          if (-not $open) { throw 'It did not open again after the update.' }
+          Write-Host 'opened again'
+          # Without a graphics card it can only say that it can't start.
+          Start-Sleep 5; Get-Process Afterimage -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1
+
+          if (Run (Join-Path (Split-Path $app) 'unins000.exe') $quiet) { throw 'Uninstalling failed.' }
+          for ($i = 0; $i -lt 30 -and (Test-Path $app); $i++) { Start-Sleep 1 }
+          if ((Test-Path $app) -or (Test-Path $key)) { throw 'Something was left behind.' }
+          Write-Host 'uninstalled'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Afterimage
+          path: windows/dist/*-Setup.exe
+          if-no-files-found: error
+          retention-days: 14
+      - name: Remove the certificate
+        if: always()
+        run: Get-ChildItem Cert:\CurrentUser\My | Where-Object Subject -eq 'CN=Afterimage Release' | Remove-Item -Force
