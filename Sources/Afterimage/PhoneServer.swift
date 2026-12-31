@@ -92,16 +92,17 @@ final class PhoneSave {
     let id = UUID().uuidString, canStop: Bool
     private let doing: String
     private var progress = 0.0, file: String?, listed = false, problem: String?
-    private(set) var task: Task<Void, Never>?
+    private var queued: UUID?
     var done: Bool { file != nil || problem != nil }
 
     init(_ source: URL, range: CMTimeRange, _ export: ClipExport, in dir: URL, isListed: @escaping (String) -> Bool) {
         canStop = export.canStop
         doing = export.doing ?? "Saving"
         Self.now = self
-        task = Task {
+        let save: ClipQueue.Work = { [self] progress in
             do {
-                let dest = try await export.save(source, range: range) { self.progress = $0 }.url
+                try Task.checkCancellation()
+                let dest = try await export.save(source, range: range) { self.progress = $0; progress($0) }.url
                 let name = PhoneSite.name(of: dest, in: dir)
                 listed = isListed(name.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "")
                 file = name
@@ -112,11 +113,15 @@ final class PhoneSave {
                 problem = "Couldn't save the clip: \(error.localizedDescription)"
             }
         }
+        if export.doing == nil { Task { await save { _ in } } } else { queued = ClipQueue.shared.add(source, doing: doing, canStop: canStop, save) }
     }
+
+    func stop() { if let queued { ClipQueue.shared.stop(queued) } }
 
     /// `listed`: the new file is in the gallery, so the page can show it.
     var state: Data {
         struct State: Encodable { let id, doing: String; let progress: Double; let canStop, listed: Bool; let file, problem: String? }
+        let doing = queued.map(ClipQueue.shared.isWaiting) == true ? "Waiting for another clip" : doing
         return (try? JSONEncoder().encode(State(id: id, doing: doing, progress: progress, canStop: canStop, listed: listed, file: file, problem: problem))) ?? Data()
     }
 }
@@ -162,7 +167,7 @@ struct PhoneSite: Sendable {
         guard path.count == 4, post == ["trim", "stop"].contains(path[2]) else { return .missing }
         if ["saving", "stop"].contains(path[2]) {
             guard let job = PhoneSave.now, job.id == path[3] else { return .missing }
-            if post, job.canStop { job.task?.cancel() }
+            if post, job.canStop { job.stop() }
             return .data(job.state, type: "application/json")
         }
         guard let source = clip(path[3]), source.pathExtension.lowercased() != "png" else { return .missing }

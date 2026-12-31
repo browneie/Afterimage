@@ -216,7 +216,8 @@ struct ConsoleLayout: View {
                     .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 18).padding(.top, 10).padding(.bottom, -8)
             }
             Media(item: item, empty: Self.dim).padding([.horizontal, .top], 18)
-            if item?.isVideo == true, preview.isTrimming || preview.convertProgress != nil {
+            QueueRows().padding(.horizontal, 18).padding(.top, 10)
+            if item?.isVideo == true, preview.isTrimming {
                 SaveAsRow().padding(.horizontal, 18).padding(.top, 10).padding(.bottom, 14)
             } else {
                 strip(width: width - 36).padding(18)
@@ -435,7 +436,8 @@ struct SidebarLayout: View {
             VStack(alignment: .leading, spacing: 0) {
                 Media(item: item, empty: p.muted)
                     .frame(height: mediaHeight(item))
-                if item?.isVideo == true, preview.isTrimming || preview.convertProgress != nil {
+                QueueRows().padding(.top, 10)
+                if item?.isVideo == true, preview.isTrimming {
                     SaveAsRow().padding(.top, 10)
                 } else if let item {
                     HStack(spacing: 7) {
@@ -927,7 +929,8 @@ struct TextLayout: View {
             Media(item: item, empty: style.muted)
                 .frame(width: width, height: width / aspect(item) + (item.isVideo ? ClipPlayer.controlsHeight : 0))
                 .clipShape(RoundedRectangle(cornerRadius: 10))
-            if item.isVideo, preview.isTrimming || preview.convertProgress != nil {
+            QueueRows()
+            if item.isVideo, preview.isTrimming {
                 SaveAsRow()
             } else {
                 HStack(spacing: 8) {

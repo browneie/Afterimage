@@ -235,7 +235,7 @@ The Mac app is written in Swift and needs Xcode 16 or later. The Windows app is 
 ./build.sh            # build/Afterimage.app for this Mac
 ./version.sh X.Y.Z    # set the version number in every file that has it
 ./make-icons.sh       # redraw every icon from Resources/icon.svg
-./release.sh 1.0.2    # universal, signed .dmg in dist/
+./release.sh 1.1.0    # universal, signed .dmg in dist/
 .build/release/Afterimage --selftest /tmp/afterimage-test   # test capture → encode → MP4 without screen permission
 ```
 

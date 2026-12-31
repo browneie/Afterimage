@@ -22,6 +22,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             .sink { [weak self] _ in self?.updateIcon() }
             .store(in: &cancellables)
 
+        ClipQueue.shared.$jobs
+            .receive(on: RunLoop.main)
+            .map { _ in ClipQueue.shared.short }
+            .removeDuplicates()
+            .sink { [weak self] in self?.showQueue($0) }
+            .store(in: &cancellables)
+
         AddonStore.shared.turnOffMissing()
         registerHotkeys(reportConflicts: true)
         settings.$hotkeys.dropFirst()
@@ -77,10 +84,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // A new version is only installed with nothing waiting, and its helper has started by now.
+        if Updater.shared.state != .installing, !ClipQueue.shared.jobs.isEmpty, !confirmStopping() { return .terminateCancel }
         guard controller.recording || controller.savesInFlight > 0 || controller.hasBookmarks else { return .terminateNow }
         Toast.show("Finishing your clip", "Afterimage quits when it's saved.", icon: "hourglass", tint: Theme.accent, duration: 30)
         Task { await controller.finishSaves(); sender.reply(toApplicationShouldTerminate: true) }
         return .terminateLater
+    }
+
+    private func confirmStopping() -> Bool {
+        let n = ClipQueue.shared.jobs.count
+        OverlayController.shared.hide()
+        let alert = NSAlert()
+        alert.messageText = "Quit and stop \(n == 1 ? "the clip" : "\(n) clips") in the queue?"
+        alert.informativeText = "\(n == 1 ? "It isn't" : "They aren't") blurred or converted yet, and the queue isn't kept. The original clips stay as they are."
+        alert.addButton(withTitle: "Keep Going")
+        alert.addButton(withTitle: "Quit")
+        NSApp.activate(ignoringOtherApps: true)
+        return alert.runModal() == .alertSecondButtonReturn
     }
 
     func applicationWillTerminate(_ notification: Notification) { LongReplay.removeLeftovers(); F0eBlur.stop(); AddonProgram.stop() }
@@ -99,6 +120,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func updateIcon() {
         statusItem?.button?.image = Self.menuBarIcon(recording: controller.recording, replay: controller.replayActive)
+    }
+
+    /// "42% +2" next to the icon while clips are blurred or converted.
+    private func showQueue(_ text: String) {
+        guard let button = statusItem.button else { return }
+        statusItem.length = text.isEmpty ? NSStatusItem.squareLength : NSStatusItem.variableLength
+        button.font = .monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
+        button.imagePosition = text.isEmpty ? .imageOnly : .imageLeading
+        button.title = text
     }
 
     /// The hourglass: an outline when idle, solid with Instant Replay on, its right half red while recording.
@@ -140,6 +170,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(header)
         menu.addItem(.separator())
 
+        let queue = ClipQueue.shared
+        if let first = queue.jobs.first {
+            for line in queue.lines { menu.addItem(withTitle: line, action: nil, keyEquivalent: "").isEnabled = false }
+            if first.canStop { menu.addItem(item("Stop This Clip", #selector(stopClip))) }
+            if queue.jobs.count > 1 { menu.addItem(item("Stop All", #selector(stopQueue))) }
+            menu.addItem(.separator())
+        }
+
         add(menu, "Save Replay", .saveReplay, #selector(saveReplay)).isEnabled = controller.replayActive
         let longer = controller.longerSaves()
         if !longer.isEmpty {
@@ -158,6 +196,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
         add(menu, "Show Overlay", .toggleOverlay, #selector(showOverlay))
         menu.addItem(item("Open Clips Folder", #selector(openFolder)))
+        if settings.blur, BlurDownload.shared.installed { menu.addItem(item("Blur Clips…", #selector(blurClips))) }
         if AddonStore.shared.formats.count > 1 { menu.addItem(item("Convert MKV to MP4…", #selector(convertMkv))) } // the Clip converter add-on
         add(menu, "Settings…", .settings, #selector(openSettings))
         menu.addItem(.separator())
@@ -181,6 +220,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func saveReplay() { controller.saveReplay() }
     @objc private func saveLonger(_ sender: NSMenuItem) { (sender.representedObject as? Controller.LongerSave).map(controller.save) }
+    @objc private func stopClip() { ClipQueue.shared.jobs.first.map { ClipQueue.shared.stop($0.id) } }
+    @objc private func stopQueue() { ClipQueue.shared.stopAll() }
+    @objc private func blurClips() { ClipPreview.shared.blurClips() }
     @objc private func convertMkv() { MkvConverter.pick() }
     @objc private func toggleReplay() { controller.toggleReplay() }
     @objc private func toggleRecording() { controller.toggleRecording() }

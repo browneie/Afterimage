@@ -1,10 +1,13 @@
 use crate::{
     addons_view::Blur,
+    blur::Preset,
     clips, convert,
     controls::{PANEL, color, line},
     engine::{Command, Engine, Event},
     overlay::{Overlay, Page, Section},
+    logic::{Export, Format},
     phone, qr,
+    queue::{Job, QUEUE, summary},
     report::Report,
     settings::{Key, Settings, Shortcut, duration},
     system::{self, Shortcuts},
@@ -220,7 +223,12 @@ fn start(testing: bool, quiet: bool) -> Result<()> {
         clean_up_later(cx);
         back_up_later(cx);
         let sending = cx.global::<State>().send.clone();
+        std::thread::spawn(|| QUEUE.watch(|jobs| system::tray_progress(summary(jobs), jobs.first().map(|j| j.percent.load(Relaxed)))));
         system::tray(move |clicked| {
+            // This is the icon's own thread, which can wait for an answer.
+            if matches!(clicked, system::Tray::Quit) && !system::may_quit() {
+                return;
+            }
             let _ = sending.try_send(match clicked {
                 system::Tray::Shortcut(s) => Message::Pressed(s),
                 system::Tray::Folder => Message::Folder,
@@ -537,6 +545,9 @@ pub fn look_for_updates(cx: &mut App, asked: bool) {
 
 /// Downloads the new version, then ends the program for Setup to replace it. A recording is finished first.
 pub fn install_update(new: online::Release, cx: &mut App) {
+    if !QUEUE.list().is_empty() {
+        return tell(cx, "Clips are still being blurred or converted. Update when they're done".into(), true);
+    }
     let done = Arc::new(AtomicU32::new(0));
     cx.global_mut::<State>().update = Update::Getting(done.clone());
     let (send, got) = async_channel::bounded(1);
@@ -625,18 +636,111 @@ pub fn back_up_later(cx: &mut App) {
 
 /// Closes the overlay, which would cover it, and asks for a file or folder.
 pub fn ask_for(folder: bool, window: &mut Window, cx: &mut App, then: impl FnOnce(PathBuf, &mut App) + 'static) {
+    ask_for_files(folder, false, window, cx, |files, cx| {
+        if let Some(file) = files.into_iter().next() {
+            then(file, cx);
+        }
+    });
+}
+
+pub fn ask_for_files(folder: bool, multiple: bool, window: &mut Window, cx: &mut App, then: impl FnOnce(Vec<PathBuf>, &mut App) + 'static) {
     cx.global_mut::<State>().before = HWND::default();
     close(window, cx);
-    let answer = cx.prompt_for_paths(PathPromptOptions { files: !folder, directories: folder, multiple: false, prompt: None });
+    let answer = cx.prompt_for_paths(PathPromptOptions { files: !folder, directories: folder, multiple, prompt: None });
     cx.spawn(async move |cx| {
         let Ok(answer) = answer.await else { return };
         cx.update(|cx| match answer {
             Ok(paths) => {
-                if let Some(path) = paths.and_then(|p| p.into_iter().next()) {
-                    then(path, cx);
+                if let Some(paths) = paths.filter(|p| !p.is_empty()) {
+                    then(paths, cx);
                 }
             }
             Err(e) => tell(cx, format!("Couldn't ask for it: {e:#}"), true),
+        });
+    })
+    .detach();
+}
+
+static QUICK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Saves a part of a clip as a new file. What takes long waits for its turn, and goes on with the overlay closed.
+pub fn save_part(source: PathBuf, (from, to): (f64, f64), whole: bool, how: Export, notes: Vec<(&'static str, String)>, cx: &mut App) {
+    let (job, slow) = (Job::new(&source, how.doing()), how.slow());
+    if slow {
+        QUEUE.add(&job);
+    }
+    // Encoding keeps a thread busy for long, and the shared ones have thumbnails to make.
+    let (send, saved) = async_channel::bounded(1);
+    let work = job.clone();
+    std::thread::spawn(move || {
+        let save = || {
+            let path = crate::logic::export_path(&work.source, &how, whole, |p| p.exists());
+            let seconds = convert::export(&work.source, from, to, &how, &path, |p| work.percent.store((p * 100.) as u32, Relaxed), &work.stop)?;
+            let _ = clips::set_note(&path, clips::GAME, clips::note(&work.source, clips::GAME).as_deref());
+            for (key, text) in &notes {
+                let _ = clips::set_note(&path, key, Some(text));
+            }
+            Ok((path, seconds))
+        };
+        let _ = send.send_blocking(if slow {
+            QUEUE.run(&work, save)
+        } else {
+            // One after another, so two never pick the same name.
+            let _turn = QUICK.lock();
+            save()
+        });
+    });
+    cx.spawn(async move |cx| {
+        let saved = saved.recv().await.unwrap_or_else(|_| Err(anyhow::anyhow!("It ended unexpectedly.")));
+        cx.update(|cx| {
+            let mut new = None;
+            match saved {
+                // The list only has videos and screenshots.
+                Ok((path, _)) if path.extension().is_some_and(|e| e != "mp4") => {
+                    tell(cx, format!("Saved {} next to the clip", path.file_name().unwrap_or_default().to_string_lossy()), false);
+                }
+                Ok((path, seconds)) => {
+                    tell(cx, format!("New clip saved, {}", duration(seconds)), false);
+                    new = Some(path);
+                }
+                Err(_) if job.stop.load(Relaxed) => tell(cx, "Stopped, nothing was saved".into(), false),
+                Err(e) => tell(cx, format!("Couldn't save {}: {e:#}", job.name()), true),
+            }
+            if let Some(window) = cx.global::<State>().window {
+                let _ = window.update(cx, |o, window, cx| o.saved(&job.source, new, slow, window, cx));
+            }
+        });
+    })
+    .detach();
+}
+
+/// Queues whole clips to be blurred with a preset.
+pub fn blur_clips(files: Vec<PathBuf>, preset: Preset, cx: &mut App) {
+    let read = cx.background_spawn(async move {
+        let one = |file: PathBuf| match crate::mp4::Clip::open(&file) {
+            Ok(clip) => Ok((clip.seconds(), crate::logic::usual_sounds(clip.sounds().iter().map(|s| s.0.as_str())), file)),
+            Err(e) => Err(format!("Couldn't read {}: {e:#}", file.file_name().unwrap_or_default().to_string_lossy())),
+        };
+        files.into_iter().map(one).collect::<Vec<_>>()
+    });
+    cx.spawn(async move |cx| {
+        let read = read.await;
+        cx.update(|cx| {
+            let (mut count, mut wrong) = (0, None);
+            for file in read {
+                match file {
+                    Ok((seconds, sounds, file)) => {
+                        count += 1;
+                        let how = Export { format: Format::Original, quality: 100, sounds, blur: Some(preset.clone()), keys: None };
+                        save_part(file, (0., seconds), true, how, Vec::new(), cx);
+                    }
+                    Err(e) => wrong = Some(e),
+                }
+            }
+            match wrong {
+                Some(e) => tell(cx, e, true),
+                None => tell(cx, format!("Blurring {}. The icon next to the clock shows how far it is", crate::logic::count(count, "clip")), false),
+            }
         });
     })
     .detach();
@@ -670,7 +774,7 @@ pub fn clean_up(folder: &Path, days: u32, for_good: bool) -> (usize, Option<anyh
         Err(e) => return (0, Some(e.into())),
     };
     let (mut gone, mut why) = (0, None);
-    for path in old {
+    for path in old.into_iter().filter(|p| !QUEUE.uses(p)) {
         match if for_good { std::fs::remove_file(&path).map_err(Into::into) } else { system::recycle(&path) } {
             Ok(()) => gone += 1,
             Err(e) => why = Some(e),

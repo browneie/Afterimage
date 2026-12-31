@@ -232,6 +232,11 @@ impl Overlay {
                 .child(small("New preset").on_click(cx.listener(|o, _, window, cx| o.start_typing(Typing::New, window, cx))))
                 .when(!s.blur_presets.is_empty(), |b| {
                     b.child(small("Rename").on_click(cx.listener(|o, _, window, cx| o.start_typing(Typing::Rename, window, cx))))
+                        .child(small("Blur many clips…").on_click(cx.listener(|o, _, window, cx| {
+                            if let Some(preset) = cx.global::<State>().settings.blur_presets.get(o.preset).cloned() {
+                                ui::ask_for_files(false, true, window, cx, |files, cx| ui::blur_clips(files, preset, cx));
+                            }
+                        })))
                         .child(small("Delete preset").on_click(cx.listener(|o, _, _, cx| o.delete_preset(cx))))
                 })
                 .child(small("Copy f0e blur's settings").on_click(cx.listener(|o, _, _, cx| o.read_own(cx)))),

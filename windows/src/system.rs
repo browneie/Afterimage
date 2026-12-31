@@ -1,4 +1,5 @@
 use crate::{
+    queue::QUEUE,
     recorders::Kept,
     settings::{Key, Shortcut},
 };
@@ -547,6 +548,63 @@ unsafe fn show_tray(window: HWND) {
     let _ = unsafe { Shell_NotifyIconW(NIM_ADD, &data) };
 }
 
+/// Draws a bar over the tray icon for how far the first clip in the queue is, and tells more when the pointer is on it.
+pub fn tray_progress(text: Option<String>, done: Option<u32>) {
+    let window = TRAY.load(Relaxed);
+    if window == 0 {
+        return;
+    }
+    let mut data = tray_data(HWND(window as _));
+    data.uFlags = NIF_ICON | NIF_TIP;
+    let size = unsafe { GetSystemMetrics(SM_CXSMICON) };
+    let Some(icon) = done.map_or_else(|| app_icon(size), |d| progress_icon(size, d)) else { return };
+    data.hIcon = icon;
+    let tip = text.map_or("Afterimage".into(), |t| format!("Afterimage: {t}"));
+    // It has to end with a zero.
+    let room = data.szTip.len() - 1;
+    data.szTip[..room].iter_mut().zip(tip.encode_utf16()).for_each(|(t, c)| *t = c);
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
+        let _ = DestroyIcon(icon);
+    }
+}
+
+/// The app's icon with a bar along its bottom, filled from the left.
+fn progress_icon(size: i32, done: u32) -> Option<HICON> {
+    let base = app_icon(size)?;
+    unsafe {
+        let header = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: size, biHeight: -size, biPlanes: 1, biBitCount: 32, ..Default::default() };
+        let (dc, mut bits) = (CreateCompatibleDC(None), std::ptr::null_mut());
+        let picture = CreateDIBSection(None, &BITMAPINFO { bmiHeader: header, ..Default::default() }, DIB_RGB_COLORS, &mut bits, None, 0);
+        let icon = picture.ok().and_then(|picture| {
+            let before = SelectObject(dc, picture.into());
+            let drawn = DrawIconEx(dc, 0, 0, base, size, size, 0, None, DI_NORMAL);
+            let _ = GdiFlush();
+            SelectObject(dc, before);
+            let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), (size * size) as usize);
+            let filled = size as usize * done.min(100) as usize / 100;
+            for row in pixels.chunks_mut(size as usize).rev().take((size as usize / 5).max(3)) {
+                let (full, rest) = row.split_at_mut(filled);
+                full.fill(0xFF000000 | crate::controls::accent());
+                rest.fill(0xFF404040);
+            }
+            let mask = CreateBitmap(size, size, 1, 1, None);
+            let icon = drawn.and_then(|()| CreateIconIndirect(&ICONINFO { fIcon: true.into(), hbmMask: mask, hbmColor: picture, ..Default::default() })).ok();
+            let _ = (DeleteObject(mask.into()), DeleteObject(picture.into()));
+            icon
+        });
+        let _ = (DeleteDC(dc), DestroyIcon(base));
+        icon
+    }
+}
+
+/// Asks first while clips are still being blurred or converted. Waits for the answer.
+pub fn may_quit() -> bool {
+    let count = QUEUE.list().len();
+    let text = format!("{} still being blurred or converted, and the queue isn't kept. The original clips stay as they are.\n\nQuit anyway?", if count == 1 { "A clip is".into() } else { format!("{count} clips are") });
+    count == 0 || unsafe { MessageBoxW(None, &HSTRING::from(text), w!("Afterimage"), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND) } == IDYES
+}
+
 /// Without this the icon stays until the pointer goes over it.
 pub fn remove_tray() {
     let window = TRAY.swap(0, Relaxed);
@@ -614,6 +672,18 @@ unsafe extern "system" fn tray_message(window: HWND, message: u32, w: WPARAM, l:
             pick(Tray::Shortcut(Shortcut::Overlay));
         } else if message == TRAY_CLICK && l.0 as u32 == WM_RBUTTONUP {
             let Ok(menu) = CreatePopupMenu() else { return LRESULT(0) };
+            let jobs = QUEUE.list();
+            for (i, job) in jobs.iter().take(10).enumerate() {
+                let text = if i == 0 { format!("{} {}%: {}", job.doing, job.percent.load(Relaxed), job.name()) } else { format!("Waiting: {}", job.name()) };
+                let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &HSTRING::from(text.replace('&', "&&")));
+            }
+            if !jobs.is_empty() {
+                let _ = AppendMenuW(menu, MF_STRING, 102, w!("Stop this clip"));
+                if jobs.len() > 1 {
+                    let _ = AppendMenuW(menu, MF_STRING, 103, w!("Stop all"));
+                }
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+            }
             for (i, s) in Shortcut::ALL.iter().enumerate() {
                 let _ = AppendMenuW(menu, MF_STRING, i + 1, &HSTRING::from(s.title()));
             }
@@ -630,6 +700,8 @@ unsafe extern "system" fn tray_message(window: HWND, message: u32, w: WPARAM, l:
                 0 => {}
                 100 => pick(Tray::Folder),
                 101 => pick(Tray::Quit),
+                102 => jobs.first().into_iter().for_each(|j| QUEUE.stop(j)),
+                103 => QUEUE.stop_all(),
                 i => pick(Tray::Shortcut(Shortcut::ALL[i - 1])),
             }
         } else {
@@ -780,6 +852,28 @@ pub fn save_png(path: &Path, pixels: &[u8], width: u32, height: u32) -> Result<(
 mod tests {
     use super::*;
     use std::{sync::mpsc, time::Duration};
+
+    #[test]
+    fn the_tray_icon_shows_how_far_it_is() {
+        for size in [16, 20, 32] {
+            let icon = progress_icon(size, 50).unwrap();
+            let pixels = unsafe {
+                let mut info = ICONINFO::default();
+                GetIconInfo(icon, &mut info).unwrap();
+                let header = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: size, biHeight: -size, biPlanes: 1, biBitCount: 32, ..Default::default() };
+                let (dc, mut pixels) = (CreateCompatibleDC(None), vec![0u32; (size * size) as usize]);
+                GetDIBits(dc, info.hbmColor, 0, size as u32, Some(pixels.as_mut_ptr().cast()), &mut BITMAPINFO { bmiHeader: header, ..Default::default() }, DIB_RGB_COLORS);
+                let _ = (DeleteDC(dc), DeleteObject(info.hbmColor.into()), DeleteObject(info.hbmMask.into()), DestroyIcon(icon));
+                pixels
+            };
+            let last = &pixels[(size * (size - 1)) as usize..];
+            let half = size as usize / 2;
+            assert!(last[..half].iter().all(|p| *p == 0xFF000000 | crate::controls::accent()) && last[half..].iter().all(|p| *p == 0xFF404040), "{last:x?}");
+            // The logo is still there above it, on nothing.
+            let above = &pixels[..(size * size / 2) as usize];
+            assert!(above.iter().any(|p| p >> 24 == 255) && above.iter().any(|p| p >> 24 == 0));
+        }
+    }
 
     unsafe extern "system" fn hides_the_pointer(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         if message == WM_SETCURSOR {

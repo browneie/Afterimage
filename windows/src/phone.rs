@@ -4,6 +4,7 @@ use crate::{
     inputs::Place,
     logic::{self, Export, Format, GIF_SECONDS, Item, QUALITY_STEPS},
     mp4::Clip,
+    queue::{self, QUEUE},
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -15,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
     },
     time::{Duration, Instant},
 };
@@ -218,21 +219,20 @@ enum Reply {
 /// What a phone is having saved. It goes on when the phone locks or leaves, and the page asks how far it is.
 struct Job {
     id: String,
-    doing: String,
-    percent: AtomicU32,
+    work: Arc<queue::Job>,
     can_stop: bool,
-    stop: AtomicBool,
     /// The new clip's name, or what went wrong.
     done: Mutex<Option<Result<String, String>>>,
 }
 
 impl Job {
     fn state(&self) -> Reply {
+        let doing = if QUEUE.waits(&self.work) { "Waiting for another clip" } else { &self.work.doing };
         let done = self.done.lock().unwrap();
         let (file, problem) = (done.as_ref().and_then(|d| d.as_ref().ok()), done.as_ref().and_then(|d| d.as_ref().err()));
-        let progress = self.percent.load(Relaxed) as f64 / 100.0;
+        let progress = self.work.percent.load(Relaxed) as f64 / 100.0;
         Reply::Data(
-            json!({ "id": self.id, "doing": self.doing, "progress": progress, "canStop": self.can_stop, "file": file, "listed": file.is_some_and(|f| f.ends_with(".mp4")), "problem": problem })
+            json!({ "id": self.id, "doing": doing, "progress": progress, "canStop": self.can_stop, "file": file, "listed": file.is_some_and(|f| f.ends_with(".mp4")), "problem": problem })
                 .to_string()
                 .into_bytes(),
             "application/json",
@@ -283,7 +283,9 @@ impl Site {
         match path[..] {
             ["stop", id] => {
                 let job = self.find(id)?;
-                job.stop.store(job.can_stop, Relaxed);
+                if job.can_stop {
+                    QUEUE.stop(&job.work);
+                }
                 Some(job.state())
             }
             ["trim", name] => self.trim(self.video(name)?, query),
@@ -315,29 +317,35 @@ impl Site {
         }
         let job = Arc::new(Job {
             id: new_key().ok()?,
-            doing: how.doing(),
-            percent: AtomicU32::new(0),
+            work: queue::Job::new(&source, how.doing()),
             can_stop: how.slow(),
-            stop: AtomicBool::new(false),
             done: Mutex::default(),
         });
         *now = Some(job.clone());
-        let (site, work) = (self.clone(), job.clone());
+        if job.can_stop {
+            QUEUE.add(&job.work);
+        }
+        let (site, phone) = (self.clone(), job.clone());
         std::thread::spawn(move || {
-            let path = logic::export_path(&source, &how, whole, |p| p.exists());
+            let work = &phone.work;
+            let save = || {
+                let path = logic::export_path(&source, &how, whole, |p| p.exists());
+                (site.work.save)(&source, from, to, &how, &path, &|p| work.percent.store((p * 100.0) as u32, Relaxed), &work.stop).map(|_| path)
+            };
             // A crash in there would leave the phone waiting for good.
-            let save = std::panic::AssertUnwindSafe(|| (site.work.save)(&source, from, to, &how, &path, &|p| work.percent.store((p * 100.0) as u32, Relaxed), &work.stop));
-            let saved = match std::panic::catch_unwind(save) {
-                Ok(Ok(_)) => Ok(site.name(&path)),
+            let saved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| if phone.can_stop { QUEUE.run(work, save) } else { save() }));
+            let new = saved.as_ref().ok().and_then(|s| s.as_ref().ok()).cloned();
+            let saved = match saved {
+                Ok(Ok(path)) => Ok(site.name(&path)),
                 _ if work.stop.load(Relaxed) => Err("Stopped. Nothing was saved.".into()),
                 Ok(Err(e)) => Err(format!("Couldn't save the clip: {e:#}")),
                 Err(_) => Err("Couldn't save the clip.".into()),
             };
-            if saved.is_ok() {
+            if let Some(path) = new {
                 let _ = clips::set_note(&path, clips::GAME, clips::note(&source, clips::GAME).as_deref());
                 (site.work.saved)();
             }
-            *work.done.lock().unwrap() = Some(saved);
+            *phone.done.lock().unwrap() = Some(saved);
         });
         Some(job.state())
     }

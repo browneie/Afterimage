@@ -38,6 +38,7 @@ These are the Mac app's files. The Windows ones are in the table after it.
 | Editing | `ClipConverter`, `Mkv`, `Sound.swift`, `SaveFrame.swift` | convert, mix sounds, save a frame |
 | Add-ons | `Addons` | the list from `browneie/afterimage-addons`, installing, and running them as separate programs that get a clip, its pictures or its sound |
 | Sharing | `Share`, `DragOut`, `PhoneServer` | copying at a size limit, dragging out, the phone page |
+| Queue | `ClipQueue` | clips being blurred or converted, one at a time, for the overlay, the phone page and the menu bar |
 | Motion blur | `Blur` | running f0e's blur, a separate program, on the part you trim |
 | Blur presets | `BlurPreset` | f0e blur's settings, presets of them, reading and writing its config files |
 | Import from another recorder | `Recorders` | reading the settings of OBS and Streamlabs |
@@ -56,6 +57,7 @@ Trimming without converting is `ClipTrimmer`, in `Clips`.
 | `capture.rs`, `duplication.rs`, `obs.rs`, `gpu.rs` | Windows.Graphics.Capture, Desktop Duplication with the pointer drawn in, OBS's game capture hook, Direct3D and colour conversion |
 | `audio.rs`, `encoder.rs`, `media.rs`, `av1.rs` | sound and a track for each app, Media Foundation |
 | `mp4.rs`, `mkv.rs`, `convert.rs`, `tool.rs`, `blur.rs` | writing, trimming and converting clips, f0e's blur |
+| `queue.rs` | clips being blurred or converted, one at a time, for the overlay, the phone page and the tray icon |
 | `clips.rs`, `inputs.rs` | the list, folders and notes on files, keys on clips |
 | `overlay.rs`, `settings_view.rs`, `addons_view.rs`, `welcome.rs`, `controls.rs`, `player.rs` | the overlay, its settings and the player |
 | `phone.rs`, `qr.rs`, `recorders.rs`, `online.rs`, `update.rs` | the phone page, importing from other recorders, downloads, updates |

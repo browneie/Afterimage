@@ -4,11 +4,11 @@ use crate::{
     engine::Status,
     inputs::{Place, Track},
     clips,
-    convert,
     logic::{self, Choice, Export, Filter, Format, Item, QUALITY_STEPS},
     media::Codec,
     mp4::Clip,
     player::Player,
+    queue::QUEUE,
     settings::{Layout, Shortcut, Source, duration},
     system::{self, Shared},
     ui::{self, State},
@@ -27,7 +27,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+        atomic::Ordering::Relaxed,
     },
     time::{Duration, Instant, SystemTime},
 };
@@ -169,11 +169,11 @@ pub struct Overlay {
     pub editing: Option<usize>,
     /// The seconds the bar shows, when that's not all of the clip.
     zoom: Option<(f64, f64)>,
-    pub saving: bool,
+    pub saving: usize,
     /// How the part being trimmed is saved.
     pub export: Export,
-    /// How far converting is in percent, and what stops it.
-    pub converting: Option<(Arc<AtomicU32>, Arc<AtomicBool>)>,
+    /// Whether clips were being converted when this was last drawn.
+    busy: bool,
     drag: Option<Drag>,
     ticking: bool,
     pub row: ScrollHandle,
@@ -184,6 +184,8 @@ pub struct Overlay {
     pointer: Option<gpui::Point<Pixels>>,
     _pointer: Task<()>,
 }
+
+const QUEUED: &str = "That clip is still being blurred or converted, or waits for it. Try again when it's done";
 
 fn follow_pointer(window: &Window, cx: &mut Context<Overlay>) -> Task<()> {
     cx.spawn_in(window, async |this, cx| {
@@ -258,10 +260,11 @@ impl Overlay {
                 cx.background_executor().timer(Duration::from_millis(500)).await;
                 let looked = this.update(cx, |o: &mut Self, cx| {
                     let new = cx.global::<State>().engine.status();
+                    let busy = !QUEUE.list().is_empty();
                     // Only what's written on screen is worth drawing again for.
                     let shown = |s: &Status| (s.replay_on, s.buffered as u64, s.recording.map(|r| r as u64), s.info.clone());
-                    if shown(&new) != shown(&o.status) || o.converting.is_some() || cx.global::<State>().blur.installing.is_some() || matches!(cx.global::<State>().update, Update::Getting(_)) {
-                        o.status = new;
+                    if shown(&new) != shown(&o.status) || busy || o.busy || cx.global::<State>().blur.installing.is_some() || matches!(cx.global::<State>().update, Update::Getting(_)) {
+                        (o.status, o.busy) = (new, busy);
                         cx.notify();
                     }
                 });
@@ -289,9 +292,9 @@ impl Overlay {
             unwanted: HashSet::new(),
             editing: None,
             zoom: None,
-            saving: false,
+            saving: 0,
             export: Export { format: Format::Original, quality: 65, sounds: Vec::new(), blur: None, keys: None },
-            converting: None,
+            busy: false,
             drag: None,
             ticking: false,
             row: ScrollHandle::new(),
@@ -647,7 +650,7 @@ impl Overlay {
     }
 
     pub fn begin_trim(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.trim.is_none() && !self.saving && self.length() > 0. {
+        if self.trim.is_none() && self.length() > 0. {
             self.pause();
             self.trim = Some((0., self.length()));
             // Only offered for clips that know them.
@@ -658,21 +661,9 @@ impl Overlay {
         }
     }
 
-    pub fn stop_converting(&mut self) {
-        if let Some((_, stop)) = &self.converting {
-            stop.store(true, Relaxed);
-        }
-    }
-
-    /// Under the player while trimming: what to save the part as. While that's converted: how far it is.
+    /// Under the player while trimming: what to save the part as.
     fn export_row(&self, cx: &mut Context<Self>) -> Div {
         let row = div().flex().flex_wrap().items_center().gap(s(5.)).px(s(10.)).py(s(7.)).text_size(s(10.));
-        if let Some((done, _)) = &self.converting {
-            let done = done.load(Relaxed);
-            let bar = div().flex_1().h(s(4.)).rounded_full().bg(white(0.1)).child(div().h_full().rounded_full().bg(color(accent())).w(gpui::relative(done as f32 / 100.)));
-            let text = div().w(s(110.)).text_color(muted()).child(format!("{} {done}%", if self.export.blurs().is_some() && done < 90 { "Blurring" } else { "Converting" }));
-            return row.child(text).child(bar).child(chip("stop", "Stop", glyph::CLOSE).on_click(cx.listener(|o, _, _, _| o.stop_converting())));
-        }
         if self.trim.is_none() {
             return row.p(px(0.));
         }
@@ -813,57 +804,50 @@ impl Overlay {
         let held = c.held.as_ref().and_then(|t| t.part((from * 1000.) as i64, (to * 1000.) as i64));
         self.pause();
         self.cancel_trim(window, cx);
-        self.saving = true;
         let whole = from < 0.05 && to > self.length() - 0.05;
         let mut how = self.export.clone();
         // The way it's set now: it may have been changed since it was picked.
         let presets = &cx.global::<State>().settings.blur_presets;
         how.blur = how.blur.and_then(|b| presets.iter().find(|p| p.name == b.name).cloned());
-        let (progress, stop) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicBool::new(false)));
-        self.converting = how.slow().then(|| (progress.clone(), stop.clone()));
-        let stopped = stop.clone();
-        cx.spawn_in(window, async move |this, cx| {
-            // Encoding keeps a thread busy for long, and the shared ones have thumbnails to make.
-            let (send, saved) = async_channel::bounded(1);
-            std::thread::spawn(move || {
-                let save = || {
-                    let path = logic::export_path(&source, &how, whole, |p| p.exists());
-                    let seconds = convert::export(&source, from, to, &how, &path, |p| progress.store((p * 100.) as u32, Relaxed), &stop)?;
-                    let _ = clips::set_note(&path, clips::GAME, clips::note(&source, clips::GAME).as_deref());
-                    if let Some(held) = held.filter(|_| how.blur.is_none() && how.draws().is_none()) {
-                        let _ = clips::set_note(&path, clips::INPUTS, Some(&held.text()));
-                    }
-                    // Blur can change how fast it plays.
-                    if how.blur.is_none() && !marks.is_empty() {
-                        let _ = clips::set_note(&path, clips::MARKS, Some(&marks));
-                    }
-                    anyhow::Ok((path, seconds))
-                };
-                let _ = send.send_blocking(save());
-            });
-            let Ok(saved) = saved.recv().await else { return };
-            let _ = this.update_in(cx, |o, window, cx| {
-                o.saving = false;
-                o.converting = None;
-                match saved {
-                    // The list only has videos and screenshots.
-                    Ok((path, _)) if path.extension().is_some_and(|e| e != "mp4") => {
-                        ui::tell(cx, format!("Saved {} next to the clip", path.file_name().unwrap_or_default().to_string_lossy()), false);
-                    }
-                    Ok((path, seconds)) => {
-                        ui::tell(cx, format!("New clip saved, {}", duration(seconds)), false);
-                        // Only when nothing else was opened meanwhile.
-                        let pick = o.current.as_ref().is_some_and(|c| path.to_string_lossy().starts_with(&*c.item.path.with_extension("").to_string_lossy()));
-                        o.refresh(pick.then_some(path), window, cx);
-                    }
-                    Err(_) if stopped.load(Relaxed) => ui::tell(cx, "Stopped, nothing was saved".into(), false),
-                    Err(e) => ui::tell(cx, format!("Couldn't save the clip: {e:#}"), true),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        self.saving += !how.slow() as usize;
+        let mut notes = Vec::new();
+        notes.extend(held.filter(|_| how.blur.is_none() && how.draws().is_none()).map(|h| (clips::INPUTS, h.text())));
+        // Blur can change how fast it plays.
+        notes.extend((how.blur.is_none() && !marks.is_empty()).then_some((clips::MARKS, marks)));
+        ui::save_part(source, (from, to), whole, how, notes, cx);
         cx.notify();
+    }
+
+    /// A part of a clip was saved, or it didn't work.
+    pub fn saved(&mut self, source: &Path, new: Option<PathBuf>, slow: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.saving = self.saving.saturating_sub(!slow as usize); // the window can be a new one
+        // Only when nothing else was opened or started meanwhile. One from the queue can be done much later.
+        let pick = !slow && self.trim.is_none() && self.current.as_ref().is_some_and(|c| c.item.path == source);
+        self.refresh(new.filter(|_| pick), window, cx);
+    }
+
+    /// What's being blurred or converted and what waits, each with a way to stop it.
+    fn queue_rows(&self) -> Div {
+        let jobs = QUEUE.list();
+        let row = || div().flex().items_center().gap(s(8.)).px(s(10.)).py(s(4.)).text_size(s(10.));
+        // shortcut: a longer queue is only counted, until the overlay has a page for it.
+        let rows = jobs.iter().take(4).enumerate().map(|(i, job)| {
+            let (done, name) = (job.percent.load(Relaxed), div().flex_1().truncate().child(job.name()));
+            let row = if i == 0 {
+                let bar = div().w(s(120.)).h(s(4.)).rounded_full().bg(white(0.1));
+                let bar = bar.child(div().h_full().rounded_full().bg(color(accent())).w(gpui::relative(done as f32 / 100.)));
+                row().child(name).child(bar).child(div().text_color(muted()).child(format!("{} {done}%", job.doing)))
+            } else {
+                row().child(name).child(div().text_color(muted()).child("Waiting"))
+            };
+            let job = job.clone();
+            row.id(("job", i)).child(chip("stop-job", if i == 0 { "Stop" } else { "Remove" }, glyph::CLOSE).flex_none().on_click(move |_, window, _| {
+                QUEUE.stop(&job);
+                window.refresh();
+            }))
+        });
+        let more = (jobs.len() > 4).then(|| row().text_color(muted()).child(format!("and {} more", jobs.len() - 4)));
+        div().flex().flex_col().children(rows).children(more)
     }
 
     /// Gives the open clip the name that was typed.
@@ -887,6 +871,9 @@ impl Overlay {
 
     pub fn delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(item) = self.current.as_ref().map(|c| c.item.clone()) else { return };
+        if QUEUE.uses(&item.path) {
+            return ui::tell(cx, QUEUED.into(), true);
+        }
         self.close_clip(window);
         window.focus(&self.focus, cx);
         cx.notify();
@@ -1238,16 +1225,22 @@ impl Overlay {
         head = head.child(words);
         if let Some(c) = current {
             if c.item.video {
-                let ready = self.trim.is_none() && !self.saving && self.length() > 0.;
-                let trim = chip("trim", if self.saving { "Saving…" } else { "Trim or convert" }, glyph::TRIM).flex_none().when(!ready, |d| d.opacity(0.5));
-                head = head.child(trim.on_click(cx.listener(|o, _, window, cx| o.begin_trim(window, cx))));
+                let ready = self.trim.is_none() && self.saving == 0 && self.length() > 0.;
+                let trim = chip("trim", if self.saving > 0 { "Saving…" } else { "Trim or convert" }, glyph::TRIM).flex_none().when(!ready, |d| d.opacity(0.5));
+                head = head.child(trim.on_click(cx.listener(|o, _, window, cx| {
+                    if o.saving == 0 {
+                        o.begin_trim(window, cx);
+                    }
+                })));
             }
             let (star, name) = if c.item.favorite { (glyph::STARRED, "Not a favorite any more") } else { (glyph::STAR, "Favorite: never deleted by itself") };
             let star = icon_chip("favorite", name, star).flex_none().tooltip(tip(name)).when(c.item.favorite, |d| d.text_color(color(accent())));
             head = head.child(star.on_click(cx.listener(|o, _, window, cx| o.favorite(window, cx))));
-            let rename = icon_chip("rename", "Rename", glyph::RENAME).flex_none().tooltip(tip("Rename")).when(self.saving, |d| d.opacity(0.5));
+            let rename = icon_chip("rename", "Rename", glyph::RENAME).flex_none().tooltip(tip("Rename")).when(self.saving > 0, |d| d.opacity(0.5));
             head = head.child(rename.on_click(cx.listener(|o, _, window, cx| {
-                if !o.saving {
+                if o.current.as_ref().is_some_and(|c| QUEUE.uses(&c.item.path)) {
+                    ui::tell(cx, QUEUED.into(), true);
+                } else if o.saving == 0 {
                     o.start_typing(Typing::Clip, window, cx);
                 }
             })));
@@ -1274,7 +1267,7 @@ impl Overlay {
             stage = stage.on_click(cx.listener(|o, _, window, cx| o.toggle_play(window, cx)));
         }
         let player = div().overflow_hidden().rounded(s(12.)).border_1().border_color(line()).bg(gpui::black()).child(stage);
-        let player = player.when(video, |d| d.child(self.player_controls(cx)).child(self.export_row(cx)));
+        let player = player.when(video, |d| d.child(self.player_controls(cx)).child(self.export_row(cx))).child(self.queue_rows());
         let marked = current.is_some_and(|c| !c.marks.is_empty()) && self.trim.is_none();
         let hint = if marked && self.typing.is_none() {
             "Highlighted: your bookmarks. Click the start of one to jump there, double-click to change it"
@@ -1336,7 +1329,10 @@ impl Overlay {
     /// Moves the ones that aren't wanted to the Recycle Bin.
     pub fn finish_recap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let paths = cx.global_mut::<State>().recap.take().map_or(Vec::new(), |r| r.1);
-        let gone: Vec<_> = std::mem::take(&mut self.unwanted).into_iter().filter(|p| paths.contains(p)).collect();
+        let (queued, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut self.unwanted).into_iter().filter(|p| paths.contains(p)).partition(|p| QUEUE.uses(p));
+        if !queued.is_empty() {
+            ui::tell(cx, QUEUED.into(), true);
+        }
         if self.current.as_ref().is_some_and(|c| gone.contains(&c.item.path)) {
             self.close_clip(window);
         }

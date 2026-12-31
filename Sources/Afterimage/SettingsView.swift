@@ -1060,6 +1060,11 @@ private struct BlurRows: View {
                     SButton(title: copied ? "Copied" : "Use them") { naming = nil; s.addBlurPreset(own) }.disabled(copied).opacity(copied ? 0.4 : 1)
                 }
             }
+            if download.installed {
+                SRow(title: "Blur many clips", hint: "Pick as many as you like. They're blurred one by one with the preset below") {
+                    SButton(title: "Choose clips…") { ClipPreview.shared.blurClips() }
+                }
+            }
             if !brief { presets }
         }
     }

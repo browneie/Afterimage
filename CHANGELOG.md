@@ -2,6 +2,13 @@
 
 What changed for users, newest first. Full notes are on the [releases page](https://github.com/browneie/Afterimage/releases).
 
+## 1.1.0 (2026-12-31)
+
+- **Blur many clips**: pick as many as you like in Settings → Add-ons, or with **Blur Clips…** in the menu bar on a Mac, and they're blurred one after another.
+- Blurring, converting and add-ons wait in a queue instead of blocking each other. The overlay lists what's running and what waits, each with a button to stop or remove it.
+- The menu bar shows how far it is. On Windows, a bar on the tray icon does.
+- You can change and trim other bookmarks while clips are being saved, and a finished clip no longer takes you away from what you're doing. Click its message to open it.
+
 ## 1.0.2 (2026-12-31)
 
 - Windows: recording no longer makes the mouse pointer disappear in full-screen games.

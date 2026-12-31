@@ -515,7 +515,7 @@ final class Controller: ObservableObject {
         guard settings.autoCleanup || settings.deleteSessions else { return }
         let dir = settings.outputDirectory, prefixes = settings.appPrefixes, forGood = settings.deleteForGood
         let days = settings.autoCleanup ? settings.cleanupDays : nil, sessionDays = settings.deleteSessions ? settings.sessionDays : nil
-        let keep: Set<URL> = router.recorder.map { [$0.url] } ?? []
+        let keep = Set(ClipQueue.shared.jobs.map(\.source) + (router.recorder.map { [$0.url] } ?? []))
         Task.detached(priority: .utility) {
             let r = Cleanup.runAll(in: dir, olderThan: days, sessions: sessionDays, forGood: forGood, keep: keep, appPrefixes: prefixes)
             guard r.count > 0 else { return }

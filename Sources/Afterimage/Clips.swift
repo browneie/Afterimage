@@ -288,6 +288,9 @@ final class ClipLibrary: ObservableObject {
 
     /// Moves clips to the Trash, with Undo on the notice.
     func trash(_ items: [ClipItem]) {
+        let queued = items.filter { ClipQueue.shared.uses($0.url) }, items = items.filter { !queued.contains($0) }
+        if !queued.isEmpty { Self.tellQueued(); ClipPreview.shared.selectNewestIfNeeded() }
+        guard !items.isEmpty else { return }
         var moved: [(from: URL, to: URL)] = []
         do {
             for item in items {
@@ -302,6 +305,10 @@ final class ClipLibrary: ObservableObject {
         guard !moved.isEmpty else { return }
         Toast.show("Moved to the Trash", moved.count == 1 ? moved[0].from.lastPathComponent : "\(moved.count) clips",
                    icon: "trash.fill", tint: .gray, duration: 8, button: ("Undo", { ClipLibrary.shared.restore(moved) }))
+    }
+
+    static func tellQueued() {
+        Toast.show("That clip is still being used", "It's being blurred or converted, or waits for it. Try again when it's done.", icon: "hourglass", tint: .orange)
     }
 
     private func restore(_ moved: [(from: URL, to: URL)]) {
@@ -326,7 +333,10 @@ final class ClipPreview: ObservableObject {
     /// Trimming: the seconds to keep, and the ones the bar shows meanwhile.
     @Published private(set) var trim: (part: ClosedRange<Double>, shown: ClosedRange<Double>)?
     var isTrimming: Bool { trim != nil }
-    @Published private(set) var isSavingTrim = false
+    /// How many are being trimmed without re-encoding. Only one at a time, so two never pick the same name.
+    @Published private var quickSaves = 0
+    private var quick: Task<Void, Never>?
+    var isSavingTrim: Bool { quickSaves > 0 }
     /// Trim's "Save as": Original (no re-encode) or a new encode, and its quality 0–100. Remembered between uses.
     @Published var exportFormat: ExportFormat = ExportFormat(rawValue: UserDefaults.standard.string(forKey: "exportFormat") ?? "") ?? .original {
         didSet { UserDefaults.standard.set(exportFormat.rawValue, forKey: "exportFormat") }
@@ -344,8 +354,6 @@ final class ClipPreview: ObservableObject {
     @Published var exportQuality: Int = UserDefaults.standard.object(forKey: "exportQuality") as? Int ?? 65 {
         didSet { UserDefaults.standard.set(exportQuality, forKey: "exportQuality") }
     }
-    /// 0…1 while converting, nil otherwise.
-    @Published private(set) var convertProgress: Double?
     /// Trim's Sound row: the clip's sounds, and which are switched on (see SoundTracks.sources).
     @Published private(set) var sounds: [ClipSound] = []
     @Published private(set) var soundsOn: Set<Int> = [] { didSet { playChosenSounds() } }
@@ -357,17 +365,13 @@ final class ClipPreview: ObservableObject {
     @Published var drawInputs = false
     /// Whether to blur what Trim saves (Settings → Add-ons → Motion blur). Remembered while Afterimage is open.
     @Published var addBlur = false
-    /// What's being done to the clip that `convertProgress` is about.
-    @Published private(set) var converting = ""
-    /// Blurring or converting, which can be stopped by cancelling it.
-    @Published private(set) var conversion: Task<Void, Never>?
     /// The parts of the clip that were also saved as replays.
     @Published private(set) var marks: ClipMarks?
     /// The one being changed: which of `marks`, and the seconds the bar shows meanwhile.
     @Published private(set) var editing: (mark: Int, shown: ClosedRange<Double>)?
 
     func editMark(_ i: Int, length: Double) {
-        guard let marks, !isTrimming, !isSavingTrim else { return }
+        guard let marks, !isTrimming else { return }
         player.pause()
         editing = (i, ClipMarks.around(marks.parts[i], length: length))
     }
@@ -448,6 +452,7 @@ final class ClipPreview: ObservableObject {
 
     func beginRename() {
         guard let item, !isTrimming, !isSavingTrim else { return }
+        guard !ClipQueue.shared.uses(item.url) else { return ClipLibrary.tellQueued() }
         renameText = item.isRenamed ? item.title : item.displayName
         renaming = true
         OverlayState.shared.capturingKeys = true // Space, arrows and Esc go to the text field
@@ -568,7 +573,7 @@ final class ClipPreview: ObservableObject {
 
     /// Puts a handle on each end of the clip, or of `part` (in milliseconds) with what's around it on the bar.
     func beginTrim(to part: Range<Int64>? = nil) {
-        guard let source = item, source.isVideo, !isTrimming, !isSavingTrim, let length, length > 0 else { return }
+        guard let source = item, source.isVideo, !isTrimming, let length, length > 0 else { return }
         endMarkEdit()
         player.pause()
         loadSounds(source.url)
@@ -618,18 +623,45 @@ final class ClipPreview: ObservableObject {
             export.inputs = drawInputs ? inputs.map { InputOverlay(track: $0, keys: s.inputKeys, place: s.inputPlace) } : nil
             export.blur = addBlur && s.blur && BlurDownload.shared.installed ? s.blurNow : nil
         }
-        isSavingTrim = true
-        convertProgress = export.doing == nil ? nil : 0
-        converting = export.doing ?? ""
-        let saving = Task {
-            defer { conversion = nil }
+        run(export, on: source, range: range)
+    }
+
+    /// Asks for clips and queues all of them to be blurred whole, with the preset that's picked.
+    func blurClips() {
+        guard BlurDownload.shared.installed else { return }
+        let preset = Settings.shared.blurNow
+        OverlayController.shared.hide()
+        let panel = NSOpenPanel()
+        panel.title = "Blur Clips"
+        panel.message = "Pick as many as you like. They're blurred one at a time with \(preset.name), and the originals are kept."
+        panel.prompt = "Blur"
+        panel.allowedContentTypes = [.mpeg4Movie, .quickTimeMovie]
+        panel.allowsMultipleSelection = true
+        panel.directoryURL = Settings.shared.outputDirectory
+        NSApp.activate()
+        guard panel.runModal() == .OK else { return }
+        let files = panel.urls
+        Task {
+            for file in files {
+                do {
+                    let length = try await AVURLAsset(url: file).load(.duration), names = await SoundTracks.names(of: file), sounds = SoundTracks.sources(names)
+                    let sound = sounds.isEmpty ? nil : SoundTracks.choose(sounds, on: Set(sounds.filter(\.on).map(\.track)), volumes: [:])
+                    run(ClipExport(sound: sound, names: names, blur: preset), on: ClipItem(url: file, date: .now), range: CMTimeRange(start: .zero, duration: length))
+                } catch { Toast.error("Couldn't read \(file.lastPathComponent)", error) }
+            }
+            Toast.show("Blurring \(files.count == 1 ? "a clip" : "\(files.count) clips")", "The menu bar shows how far it is.", icon: "hourglass", tint: Theme.accent)
+        }
+    }
+
+    func run(_ export: ClipExport, on source: ClipItem, range: CMTimeRange) {
+        let save: ClipQueue.Work = { [self] progress in
             do {
-                let (dest, format) = try await export.save(source.url, range: range) { ClipPreview.shared.convertProgress = $0 }
-                isSavingTrim = false
-                convertProgress = nil
+                try Task.checkCancellation()
+                let (dest, format) = try await export.save(source.url, range: range, progress: progress)
                 ClipLibrary.shared.refresh()
                 if let addon = export.addon { return AddonStore.saved(addon, dest) }
-                if self.item == source { open(url: dest) }
+                // One from the queue can be done much later, when something else is being looked at.
+                if export.doing == nil, self.item?.url == source.url, !isTrimming, editing == nil { open(url: dest) }
                 let show = { OverlayController.shared.show(preview: dest) }
                 if export.doing == nil {
                     Toast.show("Trimmed clip saved", "\(formatDuration(range.duration.seconds)) · \(dest.lastPathComponent)", icon: "scissors", tint: Theme.accent, onClick: show)
@@ -639,13 +671,20 @@ final class ClipPreview: ObservableObject {
                                icon: "arrow.triangle.2.circlepath", tint: Theme.accent, onClick: show)
                 }
             } catch {
-                isSavingTrim = false
-                convertProgress = nil
                 if Task.isCancelled { return }
-                Toast.error(export.addon.map { "\($0.name) didn't work" } ?? (export.doing == nil ? "Couldn't trim the clip" : "Couldn't convert the clip"), error)
+                Toast.error(export.addon.map { "\($0.name) didn't work" } ?? (export.doing == nil ? "Couldn't trim the clip" : "Couldn't convert \(source.url.lastPathComponent)"), error)
             }
         }
-        if export.canStop { conversion = saving }
+        if let doing = export.doing {
+            ClipQueue.shared.add(source.url, doing: doing, canStop: export.canStop, save)
+        } else {
+            quickSaves += 1
+            quick = Task { [before = quick] in
+                await before?.value
+                await save { _ in }
+                quickSaves -= 1
+            }
+        }
     }
 }
 
@@ -775,7 +814,8 @@ struct ClipPane: View {
             .clipShape(RoundedRectangle(cornerRadius: square ? 0 : Theme.s(12), style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: square ? 0 : Theme.s(12), style: .continuous).strokeBorder(Theme.line))
 
-            if item?.isVideo == true, preview.isTrimming || preview.convertProgress != nil {
+            QueueRows()
+            if item?.isVideo == true, preview.isTrimming {
                 SaveAsRow()
             } else {
                 HStack {
@@ -877,48 +917,37 @@ struct SaveAsRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.s(6)) {
-            if let p = preview.convertProgress {
+            // One line when there's room; in narrow layouts the slider drops to its own line.
+            ViewThatFits(in: .horizontal) {
                 HStack(spacing: Theme.s(8)) {
-                    ProgressView(value: p).tint(Theme.accent).frame(maxWidth: .infinity)
-                    Text("\(preview.converting)… \(Int(p * 100))%")
-                        .font(Theme.font(10.5)).foregroundStyle(.secondary).monospacedDigit()
-                    if let conversion = preview.conversion {
-                        Chip(title: "Stop", icon: "xmark") { conversion.cancel() }.help("Stop without saving. The original clip stays as it is.")
-                    }
+                    formats
+                    quality
+                    Spacer(minLength: 0)
                 }
-            } else {
-                // One line when there's room; in narrow layouts the slider drops to its own line.
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: Theme.s(8)) {
-                        formats
-                        quality
-                        Spacer(minLength: 0)
-                    }
-                    VStack(alignment: .leading, spacing: Theme.s(6)) {
-                        HStack(spacing: Theme.s(8)) { formats; Spacer(minLength: 0) }
-                        HStack(spacing: Theme.s(8)) { quality }
-                    }
+                VStack(alignment: .leading, spacing: Theme.s(6)) {
+                    HStack(spacing: Theme.s(8)) { formats; Spacer(minLength: 0) }
+                    HStack(spacing: Theme.s(8)) { quality }
                 }
-                if preview.saveWith == nil || preview.saveWith?.input == "sound" {
-                    if !preview.sounds.isEmpty { soundRow }
-                    ForEach(preview.sounds.filter { preview.soundsOn.contains($0.track) }) { volumeRow($0) }
-                }
-                if preview.saveWith == nil {
-                    if preview.inputs != nil { keysRow }
-                    if settings.blur { blurRow }
-                }
-                Text(preview.saveWith != nil
-                     ? "Drag the handles around \(preview.saveWith?.maxSeconds.map { "up to \(Int($0)) seconds" } ?? "the part you want"), then click \(preview.trimLabel). The original is kept."
-                     : settings.blur && preview.addBlur && blurAddon.installed
-                     ? "Drag the handles, then click \(preview.trimLabel). Blurring takes a while, about 10 seconds for each second of a big clip; the original is kept."
-                     : preview.drawInputs && preview.exportFormat == .original
-                     ? "Drag the handles, then click \(preview.trimLabel). Drawing the keys re-encodes the video at its own quality; the original is kept."
-                     : preview.exportFormat == .original
-                     ? "Drag the handles, then click \(preview.trimLabel). Saves without re-encoding; the original is kept."
-                     : "Drag the handles (or leave them at the ends for the whole clip), then click \(preview.trimLabel). Re-encodes into a new file; the original is kept.")
-                    .font(Theme.font(9.5)).foregroundStyle(.secondary).lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
             }
+            if preview.saveWith == nil || preview.saveWith?.input == "sound" {
+                if !preview.sounds.isEmpty { soundRow }
+                ForEach(preview.sounds.filter { preview.soundsOn.contains($0.track) }) { volumeRow($0) }
+            }
+            if preview.saveWith == nil {
+                if preview.inputs != nil { keysRow }
+                if settings.blur { blurRow }
+            }
+            Text(preview.saveWith != nil
+                 ? "Drag the handles around \(preview.saveWith?.maxSeconds.map { "up to \(Int($0)) seconds" } ?? "the part you want"), then click \(preview.trimLabel). The original is kept."
+                 : settings.blur && preview.addBlur && blurAddon.installed
+                 ? "Drag the handles, then click \(preview.trimLabel). Blurring takes a while, about 10 seconds for each second of a big clip; the original is kept."
+                 : preview.drawInputs && preview.exportFormat == .original
+                 ? "Drag the handles, then click \(preview.trimLabel). Drawing the keys re-encodes the video at its own quality; the original is kept."
+                 : preview.exportFormat == .original
+                 ? "Drag the handles, then click \(preview.trimLabel). Saves without re-encoding; the original is kept."
+                 : "Drag the handles (or leave them at the ends for the whole clip), then click \(preview.trimLabel). Re-encodes into a new file; the original is kept.")
+                .font(Theme.font(9.5)).foregroundStyle(.secondary).lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 

@@ -724,7 +724,7 @@ async fn trim(window: Handle, mut cx: AsyncApp) -> Result<String> {
     ensure!(with(window, &mut cx, |o, _, _| o.trim.is_none())?, "Esc didn't cancel trimming");
     choose(&mut cx)?;
     press(window, &mut cx, "enter").await?;
-    until(window, &mut cx, |o| !o.saving && o.clips.len() > before.len()).await?;
+    until(window, &mut cx, |o| o.saving == 0 && o.clips.len() > before.len()).await?;
     let now = list_clips(&folder)?;
     let new = now.iter().find(|c| !before.iter().any(|b| b.path == c.path)).context("trimming saved no file")?;
     ensure!(new.name == format!("{} (trimmed)", source.name), "the trimmed clip has another name than expected");

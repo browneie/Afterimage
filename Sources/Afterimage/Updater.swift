@@ -128,6 +128,10 @@ final class Updater: ObservableObject {
             fail("Afterimage can't replace itself in \(dest.deletingLastPathComponent().path).")
             return
         }
+        guard ClipQueue.shared.jobs.isEmpty else {
+            fail("Clips are still being blurred or converted. Update when they're done.")
+            return
+        }
         state = .downloading
         Toast.show("Downloading Afterimage \(release.version)…", nil, icon: "arrow.down.circle", tint: Theme.accent)
         Task {

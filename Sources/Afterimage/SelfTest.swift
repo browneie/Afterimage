@@ -142,6 +142,8 @@ enum SelfTest {
         if !testSessionNote() { failed = true }
         if !testBlurRules() { failed = true }
         if !testStopping(recURL, dir: dir) { failed = true }
+        if !testQueue() { failed = true }
+        if !testMarksWhileSaving(recURL, dir: dir) { failed = true }
         if !testBackup(dir: dir) { failed = true }
         if !testRename(dir: dir) { failed = true }
         if !testAddons(recURL, dir: dir) { failed = true }
@@ -1099,6 +1101,78 @@ enum SelfTest {
         ([.left, .right], " 0x0 mouse"),
         ([.space], "space:0,0,2 2x1"),
     ]
+
+    /// The queue runs one clip at a time in order, and one that's stopped while it waits never starts.
+    /// Bookmarks can be changed and trimmed while clips are being saved, and a clip that's done doesn't take their place.
+    private static func testMarksWhileSaving(_ source: URL, dir: URL) -> Bool {
+        let folder = dir.appendingPathComponent("selftest-saving"), url = folder.appendingPathComponent("long.mp4")
+        try? FileManager.default.removeItem(at: folder)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try FileManager.default.copyItem(at: source, to: url)
+        } catch { print("FAIL bookmarks while saving: \(error)"); return false }
+        ClipTags.set(url, .marks, "0-1000,1500-2500")
+        let wrong = waitForMain { () -> String? in
+            let preview = ClipPreview.shared, item = ClipItem(url: url, date: .now)
+            preview.open(item, play: false)
+            defer { preview.close() }
+            for _ in 0..<300 where preview.length == nil { try? await Task.sleep(for: .milliseconds(10)) }
+            guard let length = preview.length else { return "the clip didn't open" }
+            let part = CMTimeRange(start: .zero, duration: CMTime(seconds: 1, preferredTimescale: 600))
+            preview.run(ClipExport(), on: item, range: part)
+            preview.run(ClipExport(), on: item, range: part)
+            preview.run(ClipExport(format: .h264), on: item, range: part)
+            guard preview.isSavingTrim, !ClipQueue.shared.jobs.isEmpty else { return "nothing is being saved" }
+            preview.editMark(1, length: length)
+            guard preview.editing?.mark == 1 else { return "a bookmark can't be changed meanwhile" }
+            preview.moveMark(start: true, to: 1.2)
+            for _ in 0..<3000 where preview.isSavingTrim || !ClipQueue.shared.jobs.isEmpty { try? await Task.sleep(for: .milliseconds(10)) }
+            guard preview.item == item, preview.editing?.mark == 1 else { return "a saved clip took its place" }
+            preview.endMarkEdit()
+            guard ClipTags.get(url, .marks) == "0-1000,1200-2500" else { return "the bookmark is \(ClipTags.get(url, .marks) ?? "gone")" }
+            preview.run(ClipExport(format: .h264), on: item, range: part)
+            for _ in 0..<3000 where !ClipQueue.shared.jobs.isEmpty { try? await Task.sleep(for: .milliseconds(10)) }
+            guard preview.item == item else { return "one from the queue took its place" }
+            preview.run(ClipExport(), on: item, range: part)
+            preview.editMark(0, length: length)
+            preview.trimMark()
+            guard preview.isTrimming else { return "a bookmark can't be trimmed meanwhile" }
+            for _ in 0..<3000 where preview.isSavingTrim { try? await Task.sleep(for: .milliseconds(10)) }
+            let files = (try? FileManager.default.contentsOfDirectory(atPath: folder.path).sorted()) ?? []
+            return preview.isTrimming && files.count == 6 ? nil : "saved \(files)"
+        }
+        print("\(wrong == nil ? "" : "FAIL ")bookmarks while saving: \(wrong ?? "ok")")
+        return wrong == nil
+    }
+    private static func testQueue() -> Bool {
+        let said = waitForMain { () -> String in
+            let queue = ClipQueue(), clip = { (n: String) in URL(fileURLWithPath: "/tmp/\(n).mp4") }
+            var log: [String] = [], ids: [UUID] = []
+            for n in ["a", "b", "c", "d"] {
+                ids.append(queue.add(clip(n), doing: "Blurring", canStop: n != "d") { progress in
+                    if Task.isCancelled { log.append("\(n) never"); return }
+                    log.append("\(n) starts")
+                    progress(0.42)
+                    try? await Task.sleep(for: .milliseconds(150))
+                    log.append(Task.isCancelled ? "\(n) stopped" : "\(n) done")
+                })
+            }
+            try? await Task.sleep(for: .milliseconds(60))
+            log.append("\(queue.short), \(queue.lines[0]), \(queue.lines[1]), \(queue.uses(clip("d"))) \(queue.uses(clip("e")))")
+            queue.stop(ids[1])
+            for _ in 0..<100 where queue.isWaiting(ids[2]) { try? await Task.sleep(for: .milliseconds(10)) }
+            try? await Task.sleep(for: .milliseconds(30))
+            queue.stop(ids[2])
+            for _ in 0..<100 where queue.isWaiting(ids[3]) { try? await Task.sleep(for: .milliseconds(10)) }
+            queue.stop(ids[3]) // has started, so it runs to its end
+            for _ in 0..<100 where !queue.jobs.isEmpty { try? await Task.sleep(for: .milliseconds(10)) }
+            return (log + [queue.short]).joined(separator: "; ")
+        }
+        let ok = said == "a starts; 42% +3, Blurring: a, 42%, Waiting: b, true false; b never; a done; c starts; c stopped; d starts; d done; "
+        print("\(ok ? "" : "FAIL ")queue: \(ok ? "ok" : said)")
+        return ok
+    }
 
     /// Stopping a blur ends a program that ignores being asked, with what it started, and a stopped conversion leaves no file.
     private static func testStopping(_ source: URL, dir: URL) -> Bool {

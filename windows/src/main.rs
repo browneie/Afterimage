@@ -14,6 +14,7 @@ mod obs;
 mod online;
 mod phone;
 mod qr;
+mod queue;
 mod recorders;
 mod replay;
 mod report;
